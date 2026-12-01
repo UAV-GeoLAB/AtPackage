@@ -29,6 +29,8 @@ Conventions:
   `rotation` is a rotation vector (axis × angle in radians, angle ≤ π) from
   camera to world, as in Agisoft Metashape. The camera axes are x right,
   y down and z along the viewing direction.
+- **Pixel coordinates** (principal points and image measurements) follow
+  OpenCV: x right, y down, and (0, 0) at the centre of the top-left pixel.
 - **CRS:** world coordinates use a single block CRS. It can be a compound
   CRS (horizontal + vertical, e.g. `EPSG:2180+9651`), a 3D CRS (geocentric
   ECEF, geographic 3D, or topocentric east-north-up at a given origin), or a
@@ -70,6 +72,8 @@ block.to_atpackage("block.at.gpkg")
 block = AtPackage.from_atpackage("block.at.gpkg")
 block.tables.images  # read-only view of the tables, each a DataFrame
 block.crs            # pyproj.CRS, or None for an unreferenced block
+
+block = AtPackage.from_opf("pix4d_project/project.opf")  # Pix4D OPF calibration
 ```
 
 Every table is a pandas DataFrame and is validated against its schema

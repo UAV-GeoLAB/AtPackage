@@ -8,6 +8,7 @@ from pyproj import CRS
 
 from .crs import CrsLike, as_spatial_ref_sys, check_block_crs, to_pyproj
 from .io import atpackage as atpackage_io
+from .io import opf as opf_io
 from .schema.geopackage import UNDEFINED_CARTESIAN
 from .schema.tables import (
     AUTO_TIE_POINTS,
@@ -111,6 +112,15 @@ class AtPackage:
     def from_atpackage(cls, path: str | os.PathLike[str]) -> AtPackage:
         """Load a package from an ``.at.gpkg`` file."""
         data = atpackage_io.read_atpackage(path)
+        return cls(**data.tables, crs=data.crs)
+
+    @classmethod
+    def from_opf(cls, path: str | os.PathLike[str]) -> AtPackage:
+        """Load the calibration of a Pix4D OPF project (``project.opf`` or its folder).
+
+        See :func:`atpackage.io.opf.read_opf` for what is read and how.
+        """
+        data = opf_io.read_opf(path)
         return cls(**data.tables, crs=data.crs)
 
     def to_atpackage(

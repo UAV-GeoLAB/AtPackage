@@ -24,6 +24,9 @@ Image pose convention (as in Agisoft Metashape):
   whose rotation matrix R = exp([r]x) maps camera to world:
   ``X_world = R @ X_camera + C``.
 * Camera axes: x right, y down, z along the viewing direction.
+
+Pixel coordinates (principal points, image measurements) follow OpenCV: x
+right, y down, (0, 0) at the centre of the top-left pixel.
 """
 
 from __future__ import annotations
