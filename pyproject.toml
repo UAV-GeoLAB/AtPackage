@@ -1,6 +1,6 @@
 [project]
 name = "atpackage"
-version = "0.1.1"
+version = "0.1.2"
 description = "A Python package used to interchange photogrammetric blocks"
 readme = "README.md"
 license = "Apache-2.0"
