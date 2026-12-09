@@ -16,7 +16,8 @@ What is read from one chunk:
 * ``auto_tie_points`` / ``auto_tie_projections``: valid tie points and their
   projections in the aligned cameras.
 * ``gcps`` / ``gcp_projections``: regular markers with reference coordinates
-  (reference enabled: control point, disabled: check point).
+  (reference enabled: control point, disabled: check point). ``position`` is
+  left empty for markers without an estimated position.
 * ``manual_tie_points`` / ``manual_tie_projections``: regular markers without
   reference coordinates.
 
@@ -822,6 +823,7 @@ def _markers(
     mtp_position: list[np.ndarray] = []
     mtp_marks: list[list[tuple[int, float, float]]] = []
     skipped: list[str] = []
+    unestimated: list[str] = []
     for marker in chunk.markers:
         if marker.type != Metashape.Marker.Type.Regular:
             continue
@@ -842,8 +844,8 @@ def _markers(
 
         prior = frame.reference_to_cartesian(reference.location, reference_crs)
         if estimated is None:
-            _warn(f"marker {marker.label!r} has no estimated position; prior used")
-            estimated = prior
+            unestimated.append(marker.label)
+            estimated = np.full(3, np.nan)
         accuracy = _first_not_none(reference.accuracy, default_accuracy)
         gcp_names.append(marker.label)
         gcp_types.append(
@@ -856,18 +858,21 @@ def _markers(
         gcp_marks.append(_marks(marker, image_rows))
     if skipped:
         _warn(f"markers {skipped} have neither reference nor estimated position")
+    if unestimated:
+        _warn(f"GCPs {unestimated} have no estimated position; it is left empty")
 
     tables: dict[str, pd.DataFrame] = {}
     if gcp_names:
         n = len(gcp_names)
+        position = np.reshape(gcp_position, (n, 3))
+        has_position = ~np.isnan(position).any(axis=1)
+        world_position = np.full((n, 3), np.nan)
+        world_position[has_position] = frame.to_world(position[has_position])
         tables[GCPS.name] = pd.DataFrame(
             {
                 "name": gcp_names,
                 "type": pd.array([int(t) for t in gcp_types], dtype="UInt8"),
-                "position": pd.Series(
-                    _blobs(frame.to_world(np.reshape(gcp_position, (n, 3)))),
-                    dtype=object,
-                ),
+                "position": _optional_blobs(world_position, has_position),
                 "position_prior": pd.Series(
                     _blobs(frame.to_world(np.reshape(gcp_prior, (n, 3)))),
                     dtype=object,

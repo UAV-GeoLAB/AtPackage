@@ -46,11 +46,11 @@ def sample_package() -> AtPackage:
             "strip_index": pd.array([i // 10 for i in range(n)], dtype="UInt8"),
         }),
         gcps=pd.DataFrame({
-            "name": ["GCP1"],
-            "type": pd.array([0], dtype="UInt8"),
-            "position": [blob(637050, 486010, 100)],
-            "position_prior": [blob(637050, 486010, 100)],
-            "position_covariance": [blob(*np.eye(3).ravel())],
+            "name": ["GCP1", "UNADJUSTED"],
+            "type": pd.array([0, 3], dtype="UInt8"),
+            "position": [blob(637050, 486010, 100), None],
+            "position_prior": [blob(637050, 486010, 100), blob(637060, 486020, 101)],
+            "position_covariance": [blob(*np.eye(3).ravel())] * 2,
         }),
         gcp_projections=pd.DataFrame({
             "image_index": pd.array([3, 1], dtype="UInt32"),
@@ -78,7 +78,7 @@ def test_written_file_has_gis_layers(tmp_path):
     sample_package().to_atpackage(path)
     with sqlite3.connect(path) as con:
         assert con.execute("SELECT count(*) FROM gis_images").fetchone() == (50,)
-        assert con.execute("SELECT count(*) FROM gis_gcps").fetchone() == (1,)
+        assert con.execute("SELECT count(*) FROM gis_gcps").fetchone() == (2,)
     assert list(tmp_path.iterdir()) == [path]  # temporary file removed
 
 
@@ -150,7 +150,7 @@ def test_file_stores_crs_and_version_in_metadata(tmp_path):
         ).fetchone()
     con.close()
     assert rows == {
-        "atpackage.format_version": "0.3",
+        "atpackage.format_version": "0.4",
         "atpackage.srs_id": str(CUSTOM_SRS_ID),
         "project": "Warsaw 2024",
         "operator": "survey team",

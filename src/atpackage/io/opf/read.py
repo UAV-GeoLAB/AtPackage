@@ -15,6 +15,7 @@ What is read:
   point cloud and its ``OPF_mesh_primitive_matches`` observations.
 * ``gcps`` / ``gcp_projections`` and ``manual_tie_points`` /
   ``manual_tie_projections``: GCPs and MTPs of the input control points.
+  ``position`` is left empty for GCPs without a calibrated position.
 
 Conventions:
 
@@ -633,7 +634,7 @@ def _gcps(
         )
     uncalibrated = [g["id"] for g in kept if g["id"] not in calibrated]
     if uncalibrated:
-        _warn(f"GCPs {uncalibrated} have no calibrated position; their prior is used")
+        _warn(f"GCPs {uncalibrated} have no calibrated position; it is left empty")
     n = len(kept)
     prior = frame.to_world([projected[g["id"]]["coordinates"] for g in kept]).reshape(
         n, 3
@@ -641,10 +642,11 @@ def _gcps(
     sigmas = frame.sigmas_to_world(
         [projected[g["id"]]["sigmas"] for g in kept]
     ).reshape(n, 3)
-    position = prior.copy()
+    position = np.full((n, 3), np.nan)
     for row, gcp in enumerate(kept):
         if gcp["id"] in calibrated:
             position[row] = frame.to_world(calibrated[gcp["id"]])
+    has_position = ~np.isnan(position).any(axis=1)
     types = [
         GcpType.XYZ_CHECK if g.get("is_checkpoint") else GcpType.XYZ_CONTROL
         for g in kept
@@ -653,7 +655,7 @@ def _gcps(
         {
             "name": [g["id"] for g in kept],
             "type": pd.array([int(t) for t in types], dtype="UInt8"),
-            "position": pd.Series(_blobs(position), dtype=object),
+            "position": _optional_blobs(position, has_position),
             "position_prior": pd.Series(_blobs(prior), dtype=object),
             "position_covariance": pd.Series(
                 _blobs(_diagonal_covariances(sigmas)), dtype=object

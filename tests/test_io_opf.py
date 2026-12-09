@@ -289,6 +289,16 @@ def write_project(
                     ],
                 },
                 {
+                    "id": "UNCAL",
+                    "is_checkpoint": True,
+                    "marks": [],
+                    "geolocation": {
+                        "crs": {"definition": "EPSG:4326"},
+                        "coordinates": [52.0, 21.0, 100.0],
+                        "sigmas": [0.01] * 3,
+                    },
+                },
+                {
                     "id": "NOPROJ",
                     "is_checkpoint": False,
                     "marks": [],
@@ -334,6 +344,11 @@ def write_project(
                 {
                     "id": "CHK1",
                     "coordinates": [4.0, 5.0, -71.0],
+                    "sigmas": [0.01, 0.01, 0.01],
+                },
+                {
+                    "id": "UNCAL",
+                    "coordinates": [6.0, 7.0, -72.0],
                     "sigmas": [0.01, 0.01, 0.01],
                 },
             ],
@@ -423,6 +438,7 @@ def test_skips_what_cannot_be_stored_with_warnings(synthetic):
         "1 cameras without calibration",
         "1 tie point observations in skipped cameras dropped",
         "1 GCPs without projected coordinates",
+        "GCPs ['UNCAL'] have no calibrated position; it is left empty",
         "1 gcp_projections in skipped cameras",
         "1 MTPs without calibrated position",
     ]
@@ -505,15 +521,18 @@ def test_tie_points_and_observations(synthetic):
 def test_control_points(synthetic):
     data, _, _ = synthetic
     gcps = data.tables["gcps"]
-    assert gcps["name"].tolist() == ["GCP1", "CHK1"]
-    assert gcps["type"].tolist() == [GcpType.XYZ_CONTROL, GcpType.XYZ_CHECK]
+    assert gcps["name"].tolist() == ["GCP1", "CHK1", "UNCAL"]
+    assert gcps["type"].tolist() == [
+        GcpType.XYZ_CONTROL, GcpType.XYZ_CHECK, GcpType.XYZ_CHECK
+    ]
     np.testing.assert_allclose(
-        blob_array(gcps["position"], 3),
+        blob_array(gcps["position"][:2], 3),
         np.array([[1.01, 2.02, -70.03], [4.04, 5.05, -71.06]]) - SHIFT,
     )
+    assert gcps["position"][2] is None  # no calibrated position: not the prior
     np.testing.assert_allclose(
         blob_array(gcps["position_prior"], 3),
-        np.array([[1.0, 2.0, -70.0], [4.0, 5.0, -71.0]]) - SHIFT,
+        np.array([[1.0, 2.0, -70.0], [4.0, 5.0, -71.0], [6.0, 7.0, -72.0]]) - SHIFT,
     )
     np.testing.assert_allclose(
         blob_array(gcps["position_covariance"], 9)[0],

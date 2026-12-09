@@ -100,6 +100,24 @@ def test_gis_gcps_values():
     assert decode_point_z(gis["geom"].iloc[0]) == (2180, (500010.0, 5800020.0, 101.0))
 
 
+def test_gis_gcp_without_position_is_drawn_at_prior(con):
+    gcps = gcps_frame()
+    gcps.loc[1, "position"] = None
+    gis = gis_gcps_frame(GCPS.schema.validate(gcps), PUWG_1992)
+    assert gis["position_x"].isna().tolist() == [False, True]
+    assert gis["position_prior_x"].tolist() == [500010.1, 500090.0]
+    assert decode_point_z(gis["geom"].iloc[1]) == (2180, (500090.0, 5800080.0, 99.0))
+
+    write_gis_gcps(con, gcps, PUWG_1992)
+    stored = GIS_GCPS.read(con)
+    pd.testing.assert_frame_equal(stored, gis)
+    extent = con.execute(
+        "SELECT min_x, min_y, max_x, max_y FROM gpkg_contents"
+        " WHERE table_name = 'gis_gcps'"
+    ).fetchone()
+    assert extent == (500010.0, 5800020.0, 500090.0, 5800080.0)
+
+
 def test_gis_frames_from_empty_tables():
     assert gis_images_frame(IMAGES.empty(), UNDEFINED_CARTESIAN).empty
     assert gis_gcps_frame(GCPS.empty(), UNDEFINED_CARTESIAN).empty

@@ -476,7 +476,9 @@ MANUAL_TIE_PROJECTIONS = Table(
 GCPS = Table("gcps", (
     text_col("name"),
     int_col("type", "UInt8", allowed=GcpTypeValues),
-    float64_blob_col("position", VEC3),
+    # Adjusted position; NULL when the adjustment didn't estimate one (e.g. a
+    # point without image measurements).
+    float64_blob_col("position", VEC3, nullable=True),
     float64_blob_col("position_prior", VEC3),
     float64_blob_col("position_covariance", COV3),
 ))
@@ -491,7 +493,7 @@ METADATA = Table("metadata", (
 ))
 
 # Version of the file format (tables, conventions); bump on incompatible change.
-FORMAT_VERSION = "0.3"
+FORMAT_VERSION = "0.4"
 RESERVED_METADATA_PREFIX = "atpackage."
 
 
@@ -540,17 +542,18 @@ GIS_IMAGES = Table(
     primary_key="fid",
 )
 
-# GeoPackage point layer of the GCPs (geometry at the adjusted position),
-# derived from GCPS. Regenerated on write; never edited directly.
+# GeoPackage point layer of the GCPs, derived from GCPS. The geometry is at the
+# adjusted position, or at the prior for a GCP without one (whose position_x/y/z
+# are then NULL). Regenerated on write; never edited directly.
 GIS_GCPS = Table(
     "gis_gcps",
     (
         point_z_col("geom"),
         text_col("name"),
         int_col("type", "UInt8", allowed=GcpTypeValues, sql_type=SqlType.SMALLINT),
-        real_col("position_x"),
-        real_col("position_y"),
-        real_col("position_z"),
+        real_col("position_x", nullable=True),
+        real_col("position_y", nullable=True),
+        real_col("position_z", nullable=True),
         real_col("position_prior_x"),
         real_col("position_prior_y"),
         real_col("position_prior_z"),

@@ -68,26 +68,35 @@ def gis_images_frame(images: pd.DataFrame, crs: SpatialRefSys) -> pd.DataFrame:
 
 
 def gis_gcps_frame(gcps: pd.DataFrame, crs: SpatialRefSys) -> pd.DataFrame:
-    """Build the GIS_GCPS layer from a validated GCPS DataFrame."""
-    position = to_gis_coordinates(_blobs_to_array(gcps["position"], VEC3), crs)
+    """Build the GIS_GCPS layer from a validated GCPS DataFrame.
+
+    A GCP without an adjusted position gets NULL ``position_x/y/z`` and its
+    geometry at the prior.
+    """
     prior = to_gis_coordinates(_blobs_to_array(gcps["position_prior"], VEC3), crs)
+    prior = prior.reshape(-1, 3)
+    has_position = gcps["position"].notna().to_numpy()
+    position = np.full_like(prior, np.nan)
+    if has_position.any():
+        position[has_position] = to_gis_coordinates(
+            _blobs_to_array(gcps["position"][has_position], VEC3), crs
+        )
     df = gcps[["name", "type"]].reset_index(drop=True).assign(
         **_xyz_columns("position", position),
         **_xyz_columns("position_prior", prior),
     )
+    geometry = np.where(has_position[:, None], position, prior)
     srs_id = gis_crs(crs).srs_id
-    return GIS_GCPS.schema.validate(_with_geometry(df, position, srs_id))
+    return GIS_GCPS.schema.validate(_with_geometry(df, geometry, srs_id))
 
 
-def _replace_layer(con: sqlite3.Connection, table: Table, df: pd.DataFrame) -> None:
+def _replace_layer(
+    con: sqlite3.Connection, table: Table, df: pd.DataFrame, xy: np.ndarray
+) -> None:
+    """Replace the rows of ``table``; ``xy`` are the geometry coordinates."""
     extent = None
     if not df.empty:
-        extent = (
-            df["position_x"].min(),
-            df["position_y"].min(),
-            df["position_x"].max(),
-            df["position_y"].max(),
-        )
+        extent = (*xy[:, :2].min(axis=0), *xy[:, :2].max(axis=0))
     with con:
         con.execute(f"DELETE FROM {table.name}")
     table.write(con, df)
@@ -99,11 +108,20 @@ def write_gis_images(
     con: sqlite3.Connection, images: pd.DataFrame, crs: SpatialRefSys
 ) -> None:
     """Replace the GIS_IMAGES layer with one built from ``images``."""
-    _replace_layer(con, GIS_IMAGES, gis_images_frame(images, crs))
+    df = gis_images_frame(images, crs)
+    xy = df[["position_x", "position_y"]].to_numpy()
+    _replace_layer(con, GIS_IMAGES, df, xy)
 
 
 def write_gis_gcps(
     con: sqlite3.Connection, gcps: pd.DataFrame, crs: SpatialRefSys
 ) -> None:
     """Replace the GIS_GCPS layer with one built from ``gcps``."""
-    _replace_layer(con, GIS_GCPS, gis_gcps_frame(gcps, crs))
+    df = gis_gcps_frame(gcps, crs)
+    # Where the geometry is: the position, or the prior when it's missing.
+    xy = np.where(
+        df[["position_x"]].notna().to_numpy(),
+        df[["position_x", "position_y"]].to_numpy(),
+        df[["position_prior_x", "position_prior_y"]].to_numpy(),
+    )
+    _replace_layer(con, GIS_GCPS, df, xy)
