@@ -455,18 +455,23 @@ def _tie_point_columns() -> tuple[Col, ...]:
     )
 
 
-def _projection_columns() -> tuple[Col, ...]:
+def _projection_columns(point_index: str) -> tuple[Col, ...]:
+    """Image measurements: image row, point row (``point_index``), pixel x, y."""
     return (
         int_col("image_index", "UInt32"),
-        int_col("tie_point_index", "Int64", min_value=0),
+        int_col(point_index, "Int64", min_value=0),
         float64_blob_col("position", VEC2),
     )
 
 
 AUTO_TIE_POINTS = Table("auto_tie_points", _tie_point_columns())
-AUTO_TIE_PROJECTIONS = Table("auto_tie_projections", _projection_columns())
+AUTO_TIE_PROJECTIONS = Table(
+    "auto_tie_projections", _projection_columns("tie_point_index")
+)
 MANUAL_TIE_POINTS = Table("manual_tie_points", _tie_point_columns())
-MANUAL_TIE_PROJECTIONS = Table("manual_tie_projections", _projection_columns())
+MANUAL_TIE_PROJECTIONS = Table(
+    "manual_tie_projections", _projection_columns("tie_point_index")
+)
 
 GCPS = Table("gcps", (
     text_col("name"),
@@ -476,7 +481,7 @@ GCPS = Table("gcps", (
     float64_blob_col("position_covariance", COV3),
 ))
 
-GCP_PROJECTIONS = Table("gcp_projections", _projection_columns())
+GCP_PROJECTIONS = Table("gcp_projections", _projection_columns("gcp_index"))
 
 # Key-value block metadata. Values are text; encode structured values (e.g. as
 # JSON) yourself. Keys starting with "atpackage." are reserved for the format.
@@ -486,7 +491,7 @@ METADATA = Table("metadata", (
 ))
 
 # Version of the file format (tables, conventions); bump on incompatible change.
-FORMAT_VERSION = "0.2"
+FORMAT_VERSION = "0.3"
 RESERVED_METADATA_PREFIX = "atpackage."
 
 
@@ -595,6 +600,39 @@ TABLES: tuple[Table, ...] = (
     GCP_PROJECTIONS,
     METADATA,
 )
+
+# Tables whose *_index columns point into other tables: a table is only
+# meaningful together with the tables it refers to.
+TABLE_DEPENDENCIES: dict[str, frozenset[str]] = {
+    IMAGES.name: frozenset({CAMERAS.name}),
+    AUTO_TIE_PROJECTIONS.name: frozenset({IMAGES.name, AUTO_TIE_POINTS.name}),
+    MANUAL_TIE_PROJECTIONS.name: frozenset({IMAGES.name, MANUAL_TIE_POINTS.name}),
+    GCP_PROJECTIONS.name: frozenset({IMAGES.name, GCPS.name}),
+}
+
+
+def select_tables(names: Iterable[str]) -> frozenset[str]:
+    """Table names plus every table they depend on, and always the metadata.
+
+    E.g. ``{"gcp_projections"}`` gives ``gcp_projections``, ``images``,
+    ``gcps``, ``cameras`` and ``metadata``. Raises ``ValueError`` for unknown
+    names.
+    """
+    if isinstance(names, str):
+        raise TypeError(f"expected a collection of table names, not {names!r}")
+    selected = set(names)
+    unknown = selected - {table.name for table in TABLES}
+    if unknown:
+        raise ValueError(f"Unknown tables: {sorted(unknown)}")
+    pending = list(selected)
+    while pending:
+        for dependency in TABLE_DEPENDENCIES.get(pending.pop(), ()):
+            if dependency not in selected:
+                selected.add(dependency)
+                pending.append(dependency)
+    selected.add(METADATA.name)
+    return frozenset(selected)
+
 
 # Tables computed from TABLES for display in GIS software.
 GIS_TABLES: tuple[Table, ...] = tuple(layer.table for layer in GIS_LAYERS)

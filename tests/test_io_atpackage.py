@@ -54,7 +54,7 @@ def sample_package() -> AtPackage:
         }),
         gcp_projections=pd.DataFrame({
             "image_index": pd.array([3, 1], dtype="UInt32"),
-            "tie_point_index": pd.array([0, 0], dtype="Int64"),
+            "gcp_index": pd.array([0, 0], dtype="Int64"),
             "position": [blob(10.5, 20.5), blob(30.5, 40.5)],
         }),
         crs=CS92_EVRF,
@@ -150,7 +150,7 @@ def test_file_stores_crs_and_version_in_metadata(tmp_path):
         ).fetchone()
     con.close()
     assert rows == {
-        "atpackage.format_version": "0.2",
+        "atpackage.format_version": "0.3",
         "atpackage.srs_id": str(CUSTOM_SRS_ID),
         "project": "Warsaw 2024",
         "operator": "survey team",
@@ -217,3 +217,37 @@ def test_same_authority_srs_reuses_existing_row(tmp_path):
     path = tmp_path / "x.at.gpkg"
     AtPackage(crs=wgs84).to_atpackage(path)
     assert read_atpackage(path).crs.srs_id == 4326
+
+
+def test_write_selected_tables(tmp_path):
+    path = tmp_path / "block.at.gpkg"
+    block = sample_package()
+    block.to_atpackage(path, tables={"cameras", "images", "gcps"})
+    data = read_atpackage(path)
+
+    for name in ("cameras", "images", "gcps", "metadata"):
+        pd.testing.assert_frame_equal(
+            data.tables[name], getattr(block.tables, name)
+        )
+    assert data.tables["gcp_projections"].empty
+    assert data.tables["auto_tie_points"].empty
+    assert data.crs == block._crs
+
+
+def test_write_selected_tables_adds_dependencies(tmp_path):
+    path = tmp_path / "block.at.gpkg"
+    block = sample_package()
+    block.to_atpackage(path, tables={"gcp_projections"})
+    data = read_atpackage(path)
+
+    for name in ("gcp_projections", "gcps", "images", "cameras"):
+        assert len(data.tables[name]) == len(getattr(block.tables, name)) > 0
+
+
+@pytest.mark.parametrize(
+    ("tables", "error"),
+    [({"camera"}, ValueError), ("images", TypeError)],
+)
+def test_write_selected_tables_rejects_bad_names(tmp_path, tables, error):
+    with pytest.raises(error):
+        sample_package().to_atpackage(tmp_path / "block.at.gpkg", tables=tables)

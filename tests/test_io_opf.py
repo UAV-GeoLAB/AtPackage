@@ -520,7 +520,7 @@ def test_control_points(synthetic):
         np.diag([0.01, 0.02, 0.03]).ravel() ** 2,
     )
     marks = data.tables["gcp_projections"]
-    assert marks["tie_point_index"].tolist() == [0, 1]
+    assert marks["gcp_index"].tolist() == [0, 1]
     assert marks["image_index"].tolist() == [1, 0]
     np.testing.assert_allclose(
         blob_array(marks["position"], 2), [[10.5, 11.5], [20.5, 21.5]]

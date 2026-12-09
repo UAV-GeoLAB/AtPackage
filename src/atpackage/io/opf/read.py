@@ -516,7 +516,8 @@ def _projections(
     return pd.DataFrame(
         {
             "image_index": pd.array(image_index, dtype="UInt32"),
-            "tie_point_index": pd.array(point_index, dtype="Int64"),
+            # tie_point_index, or gcp_index for gcp_projections
+            table.columns[1].name: pd.array(point_index, dtype="Int64"),
             "position": pd.Series(_blobs(pixels.reshape(-1, 2)), dtype=object),
         },
         columns=[c.name for c in table.columns],

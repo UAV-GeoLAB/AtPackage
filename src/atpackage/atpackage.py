@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 
 import pandas as pd
 from pyproj import CRS
 
 from .crs import CrsLike, as_spatial_ref_sys, check_block_crs, to_pyproj
 from .io import atpackage as atpackage_io
+from .io import metashape as metashape_io
 from .io import opf as opf_io
 from .schema.geopackage import UNDEFINED_CARTESIAN
 from .schema.tables import (
@@ -21,6 +22,7 @@ from .schema.tables import (
     MANUAL_TIE_PROJECTIONS,
     METADATA,
     Table,
+    select_tables,
     validate_user_metadata,
 )
 from .tables import RawTables, Tables
@@ -123,13 +125,47 @@ class AtPackage:
         data = opf_io.read_opf(path)
         return cls(**data.tables, crs=data.crs)
 
-    def to_atpackage(
-        self, path: str | os.PathLike[str], *, overwrite: bool = False
-    ) -> None:
-        """Save the package to an ``.at.gpkg`` file (a GeoPackage)."""
-        atpackage_io.write_atpackage(
-            path,
-            self._raw_tables.as_dict(),
-            self._crs,
-            overwrite=overwrite,
+    @classmethod
+    def from_metashape(
+        cls,
+        path: str | os.PathLike[str],
+        chunk_name: str | None = None,
+        crs: str = "enu",
+        geoids_dir: str | os.PathLike[str] | None = None,
+    ) -> AtPackage:
+        """Load one chunk of an Agisoft Metashape project (``.psx``).
+
+        Needs the ``Metashape`` module. ``crs`` is ``"enu"``, ``"ecef"`` or
+        ``"crs"``; see :func:`atpackage.io.metashape.read_chunk`.
+
+        ``geoids_dir`` is a folder of geoid grids to register first, e.g.
+        ``"C:/Program Files/Agisoft/Metashape Pro/geoids"``. The stand-alone
+        ``Metashape`` module ships no geoids, and a transformation to a CRS
+        whose heights need a missing grid crashes Python instead of raising.
+        """
+        data = metashape_io.read_metashape(
+            path, chunk_name, crs, geoids_dir=geoids_dir
         )
+        return cls(**data.tables, crs=data.crs)
+
+    def to_atpackage(
+        self,
+        path: str | os.PathLike[str],
+        *,
+        tables: Iterable[str] | None = None,
+        overwrite: bool = False,
+    ) -> None:
+        """Save the package to an ``.at.gpkg`` file (a GeoPackage).
+
+        ``tables`` names the tables to write, e.g.
+        ``{"cameras", "images", "gcps"}``; ``None`` (the default) writes all.
+        The tables a selected table refers to are written too (``images``
+        brings ``cameras``, ``gcp_projections`` brings ``images`` and
+        ``gcps``, ...; see :func:`atpackage.schema.tables.select_tables`), and
+        so is the metadata. The other tables exist in the file but are empty.
+        """
+        data = self._raw_tables.as_dict()
+        if tables is not None:
+            selected = select_tables(tables)
+            data = {name: df for name, df in data.items() if name in selected}
+        atpackage_io.write_atpackage(path, data, self._crs, overwrite=overwrite)

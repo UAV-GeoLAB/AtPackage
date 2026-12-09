@@ -68,6 +68,8 @@ block = AtPackage(
     metadata={"project": "Example block"},
 )
 block.to_atpackage("block.at.gpkg")
+# Only some tables (the tables they refer to are added, the rest stay empty):
+block.to_atpackage("poses.at.gpkg", tables={"cameras", "images", "gcps"})
 
 block = AtPackage.from_atpackage("block.at.gpkg")
 block.tables.images  # read-only view of the tables, each a DataFrame
