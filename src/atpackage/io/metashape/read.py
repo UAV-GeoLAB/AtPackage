@@ -7,10 +7,10 @@ the package works without it.
 What is read from one chunk:
 
 * ``cameras``: frame sensors used by aligned images, with their adjusted
-  calibration as ``FULL_OPENCV``: fx = f + B1, fy = f, k1..k3 = K1..K3,
-  p1 = P2, p2 = P1 (Metashape's P1 multiplies r² + 2x², OpenCV's p2 does),
-  k4..k6 = 0. K4, B2, P3 and P4 can't be stored and are dropped with a
-  warning.
+  calibration as the ``METASHAPE`` model: every parameter of the Metashape
+  frame camera (f, B1, B2, K1..K4, P1..P4) unchanged, and the principal point
+  as package pixel coordinates (see
+  :class:`atpackage.schema.enums.CameraDistortionModelType`).
 * ``images``: aligned regular cameras in chunk order, with priors from the
   camera references.
 * ``auto_tie_points`` / ``auto_tie_projections``: valid tie points and their
@@ -99,7 +99,7 @@ OUTPUT_CRS: tuple[str, ...] = ("enu", "ecef", "crs")
 # Suffixes of the geoid grids registered by register_geoids.
 GEOID_EXTENSIONS: tuple[str, ...] = (".tif", ".tiff", ".gtx")
 
-_FULL_OPENCV = CameraDistortionModelType.FULL_OPENCV.value.key
+_METASHAPE_MODEL = CameraDistortionModelType.METASHAPE.value.key
 
 # Metashape pixel origin: top-left corner of the image; OpenCV: centre of the
 # top-left pixel.
@@ -491,17 +491,14 @@ def _camera_parameters(sensor: Metashape.Sensor) -> list[float]:
             f"sensor {sensor.label!r}: {sensor.type} sensors are not supported"
         )
     c = sensor.calibration
-    dropped = {
-        name: value
-        for name, value in (("K4", c.k4), ("B2", c.b2), ("P3", c.p3), ("P4", c.p4))
-        if value
-    }
-    if dropped:
-        _warn(f"sensor {sensor.label!r}: {dropped} can't be stored and are dropped")
+    # Metashape measures cx, cy from the image centre, with (0, 0) at the
+    # image corner; the package wants pixel coordinates of the OpenCV frame.
     cx = 0.5 * sensor.width + c.cx + _METASHAPE_TO_OPENCV_PIXEL
     cy = 0.5 * sensor.height + c.cy + _METASHAPE_TO_OPENCV_PIXEL
-    # fx, fy, cx, cy, k1, k2, p1, p2, k3, k4, k5, k6
-    return [c.f + c.b1, c.f, cx, cy, c.k1, c.k2, c.p2, c.p1, c.k3, 0.0, 0.0, 0.0]
+    # f, cx, cy, b1, b2, k1, k2, k3, k4, p1, p2, p3, p4
+    return [
+        c.f, cx, cy, c.b1, c.b2, c.k1, c.k2, c.k3, c.k4, c.p1, c.p2, c.p3, c.p4
+    ]
 
 
 def _cameras(sensors: list[Metashape.Sensor]) -> pd.DataFrame:
@@ -510,7 +507,7 @@ def _cameras(sensors: list[Metashape.Sensor]) -> pd.DataFrame:
     ]  # mm -> m
     return pd.DataFrame({
         "name": [s.label or str(s.key) for s in sensors],
-        "model": pd.array([_FULL_OPENCV] * len(sensors), dtype="Int8"),
+        "model": pd.array([_METASHAPE_MODEL] * len(sensors), dtype="Int8"),
         "width": pd.array([s.width for s in sensors], dtype="UInt32"),
         "height": pd.array([s.height for s in sensors], dtype="UInt32"),
         "parameters": pd.Series(

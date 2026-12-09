@@ -15,7 +15,7 @@ It holds these tables:
 
 | Table | Content |
 |---|---|
-| `cameras` | Camera models (COLMAP-style distortion models) and their parameters |
+| `cameras` | Camera models (COLMAP-style distortion models, plus the full Metashape frame model `METASHAPE`) and their parameters |
 | `images` | Image paths, poses, priors and covariances, timestamps, strips |
 | `auto_tie_points`, `auto_tie_projections` | Automatic tie points and their image measurements |
 | `manual_tie_points`, `manual_tie_projections` | Manual tie points and their image measurements |

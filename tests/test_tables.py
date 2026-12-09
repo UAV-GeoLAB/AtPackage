@@ -169,7 +169,15 @@ def cameras_frame(model: int, n_params: int) -> pd.DataFrame:
 
 @pytest.mark.parametrize(
     "model, n_params, valid",
-    [(1, 4, True), (1, 5, False), (6, 12, True), (-2, 7, True), (-1, 0, True)],
+    [
+        (1, 4, True),
+        (1, 5, False),
+        (6, 12, True),
+        (19, 13, True),  # METASHAPE
+        (19, 12, False),
+        (-2, 7, True),
+        (-1, 0, True),
+    ],
 )
 def test_camera_parameters_match_model(con, model, n_params, valid):
     df = cameras_frame(model, n_params)

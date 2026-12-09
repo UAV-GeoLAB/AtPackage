@@ -68,6 +68,24 @@ class CameraDistortionModelType(Enum):
     SKEWED_PINHOLE = CameraDistortionModel(
         18, "SKEWED_PINHOLE", 5, "fx, fy, cx, cy, s"
     )
+    # Agisoft Metashape frame camera, with Metashape's own parameter meanings
+    # (P1, P2 are NOT OpenCV's p1, p2: OpenCV p1 = P2, p2 = P1). For camera
+    # coordinates X, Y, Z:
+    #   x = X / Z, y = Y / Z, r2 = x^2 + y^2
+    #   radial = 1 + k1 r2 + k2 r2^2 + k3 r2^3 + k4 r2^4
+    #   tangential = 1 + p3 r2 + p4 r2^2
+    #   x' = x radial + (p1 (r2 + 2 x^2) + 2 p2 x y) tangential
+    #   y' = y radial + (p2 (r2 + 2 y^2) + 2 p1 x y) tangential
+    #   u = cx + x' (f + b1) + y' b2
+    #   v = cy + y' f
+    # cx, cy are package pixel coordinates (OpenCV: (0, 0) at the centre of
+    # the top-left pixel), i.e. Metashape's w / 2 + cx - 0.5, h / 2 + cy - 0.5.
+    METASHAPE = CameraDistortionModel(
+        19,
+        "METASHAPE",
+        13,
+        "f, cx, cy, b1, b2, k1, k2, k3, k4, p1, p2, p3, p4",
+    )
 
 CameraDistortionModelTypeKeys = {x.value.key for x in CameraDistortionModelType}
 CameraDistortionModelTypeValues = {x.value for x in CameraDistortionModelType}
