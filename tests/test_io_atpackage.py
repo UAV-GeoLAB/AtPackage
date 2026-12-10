@@ -150,7 +150,7 @@ def test_file_stores_crs_and_version_in_metadata(tmp_path):
         ).fetchone()
     con.close()
     assert rows == {
-        "atpackage.format_version": "0.4",
+        "atpackage.format_version": "0.5",
         "atpackage.srs_id": str(CUSTOM_SRS_ID),
         "project": "Warsaw 2024",
         "operator": "survey team",

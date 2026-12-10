@@ -493,7 +493,7 @@ METADATA = Table("metadata", (
 ))
 
 # Version of the file format (tables, conventions); bump on incompatible change.
-FORMAT_VERSION = "0.4"
+FORMAT_VERSION = "0.5"
 RESERVED_METADATA_PREFIX = "atpackage."
 
 

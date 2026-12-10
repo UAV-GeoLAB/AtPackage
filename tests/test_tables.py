@@ -173,8 +173,8 @@ def cameras_frame(model: int, n_params: int) -> pd.DataFrame:
         (1, 4, True),
         (1, 5, False),
         (6, 12, True),
-        (19, 13, True),  # METASHAPE
-        (19, 12, False),
+        (19, 11, True),  # METASHAPE
+        (19, 13, False),  # no P3, P4
         (-2, 7, True),
         (-1, 0, True),
     ],
