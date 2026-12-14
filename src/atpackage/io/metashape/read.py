@@ -15,11 +15,12 @@ What is read from one chunk:
   camera references.
 * ``auto_tie_points`` / ``auto_tie_projections``: valid tie points and their
   projections in the aligned cameras.
-* ``gcps`` / ``gcp_projections``: regular markers with reference coordinates
-  (reference enabled: control point, disabled: check point). ``position`` is
-  left empty for markers without an estimated position.
+* ``markers`` / ``marker_projections``: regular markers with reference
+  coordinates (reference enabled: control point, disabled: check point).
+  ``position`` is left empty for markers without an estimated position.
 * ``manual_tie_points`` / ``manual_tie_projections``: regular markers without
-  reference coordinates.
+  reference coordinates but with an estimated position. Markers with neither
+  are skipped. (No marker is read as ``IMAGE_ONLY``.)
 
 Conventions:
 
@@ -41,7 +42,7 @@ Conventions:
   the estimated camera rotation, so ``position_prior`` is comparable with
   ``position``. Only enabled references are read, and only for cameras of
   master sensors.
-* ``position_covariance`` of images and GCPs holds the prior accuracy
+* ``position_covariance`` of images and markers holds the prior accuracy
   (reference accuracy, or the chunk default), rotated to the world axes.
   ``rotation_covariance`` is left empty.
 * Pixel coordinates follow OpenCV: (0, 0) at the centre of the top-left
@@ -68,28 +69,27 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
-import pandas as pd
 from pyproj import CRS
 from pyproj.exceptions import CRSError
 from scipy.spatial.transform import Rotation
 
 from ...crs import as_spatial_ref_sys
-from ...schema.enums import CameraDistortionModelType, GcpType
+from ...schema.enums import CameraDistortionModelType, MarkerType
 from ...schema.geopackage import UNDEFINED_CARTESIAN, SpatialRefSys
 from ...schema.tables import (
     AUTO_TIE_POINTS,
     AUTO_TIE_PROJECTIONS,
     CAMERAS,
-    FLOAT64_BLOB_DTYPE,
-    GCP_PROJECTIONS,
-    GCPS,
     IMAGES,
     MANUAL_TIE_POINTS,
     MANUAL_TIE_PROJECTIONS,
-    METADATA,
+    MARKER_PROJECTIONS,
+    MARKERS,
+    Columns,
     Table,
+    parse_timestamps,
 )
-from .._package_data import PackageData
+from .._package_data import PackageData, projection_columns
 
 if TYPE_CHECKING:
     import Metashape
@@ -100,7 +100,7 @@ OUTPUT_CRS: tuple[str, ...] = ("enu", "ecef", "crs")
 # Suffixes of the geoid grids registered by register_geoids.
 GEOID_EXTENSIONS: tuple[str, ...] = (".tif", ".tiff", ".gtx")
 
-_METASHAPE_MODEL = CameraDistortionModelType.METASHAPE.value.key
+_METASHAPE_MODEL = CameraDistortionModelType.METASHAPE.value
 
 # Metashape pixel origin: top-left corner of the image; OpenCV: centre of the
 # top-left pixel.
@@ -167,36 +167,21 @@ def register_geoids(folder: str | os.PathLike[str]) -> list[Path]:
 
 
 def read_chunk(chunk: Metashape.Chunk, crs: OutputCrs = "enu") -> PackageData:
-    """Read an open Metashape chunk (e.g. ``Metashape.app.document.chunk``)."""
+    """Read an open Metashape chunk (e.g. ``Metashape.app.document.chunk``).
+
+    The tables are checked when a block is built from them or they are
+    written.
+    """
     if crs not in OUTPUT_CRS:
         raise ValueError(f"crs must be one of {OUTPUT_CRS}, not {crs!r}")
     frame = _world_frame(chunk, crs)
     cameras, images, aligned = _images(chunk, frame)
     image_rows = {camera.key: row for row, camera in enumerate(aligned)}
 
-    tables: dict[str, pd.DataFrame] = {CAMERAS.name: cameras, IMAGES.name: images}
+    tables: dict[str, Columns] = {CAMERAS.name: cameras, IMAGES.name: images}
     tables.update(_tie_points(chunk, aligned, frame))
     tables.update(_markers(chunk, image_rows, frame))
-    tables[METADATA.name] = _metadata(chunk, crs)
-
-    all_tables = (
-        CAMERAS,
-        IMAGES,
-        AUTO_TIE_POINTS,
-        AUTO_TIE_PROJECTIONS,
-        MANUAL_TIE_POINTS,
-        MANUAL_TIE_PROJECTIONS,
-        GCPS,
-        GCP_PROJECTIONS,
-        METADATA,
-    )
-    validated = {
-        table.name: table.schema.validate(tables[table.name])
-        if table.name in tables
-        else table.empty()
-        for table in all_tables
-    }
-    return PackageData(validated, frame.crs)
+    return PackageData(tables, _metadata(chunk, crs), frame.crs)
 
 
 def _select_chunk(document: Metashape.Document, label: str | None) -> Metashape.Chunk:
@@ -441,44 +426,14 @@ def _world_frame(chunk: Metashape.Chunk, kind: str) -> _WorldFrame:
 # --- table helpers ------------------------------------------------------------
 
 
-def _blobs(values: Any) -> list[bytes]:
-    """One little-endian float64 blob per row of a 2D array."""
-    array = np.ascontiguousarray(values, dtype=FLOAT64_BLOB_DTYPE)
-    if len(array) == 0:
-        return []
-    row = np.dtype((np.void, array.shape[1] * array.itemsize))
-    return array.view(row).ravel().tolist()
-
-
-def _optional_blobs(values: np.ndarray, present: np.ndarray) -> pd.Series:
-    blobs: list[bytes | None] = [None] * len(values)
-    for row, blob in zip(np.flatnonzero(present), _blobs(values[present]), strict=True):
-        blobs[row] = blob
-    return pd.Series(blobs, dtype=object)
-
-
 def _covariance(sigmas: np.ndarray, local_to_world: Rotation) -> np.ndarray:
-    """Row-major 3x3 covariance (9,) of local sigmas, in world axes."""
+    """3x3 covariance of local sigmas, in world axes."""
     matrix = local_to_world.as_matrix()
-    return (matrix @ np.diag(np.square(sigmas)) @ matrix.T).ravel()
+    return matrix @ np.diag(np.square(sigmas)) @ matrix.T
 
 
 def _to_opencv_pixels(xy: Any) -> np.ndarray:
     return np.asarray(xy, dtype=np.float64) + _METASHAPE_TO_OPENCV_PIXEL
-
-
-def _projections(
-    table: Table, image_index: Any, point_index: Any, pixels: np.ndarray
-) -> pd.DataFrame:
-    return pd.DataFrame(
-        {
-            "image_index": pd.array(image_index, dtype="UInt32"),
-            # tie_point_index, or gcp_index for gcp_projections
-            table.columns[1].name: pd.array(point_index, dtype="Int64"),
-            "position": pd.Series(_blobs(pixels.reshape(-1, 2)), dtype=object),
-        },
-        columns=[c.name for c in table.columns],
-    )
 
 
 # --- cameras and images -------------------------------------------------------
@@ -508,21 +463,23 @@ def _camera_parameters(sensor: Metashape.Sensor) -> list[float]:
     return [c.f, cx, cy, c.k1, c.k2, c.k3, c.k4, c.p1, c.p2, c.b1, c.b2]
 
 
-def _cameras(sensors: list[Metashape.Sensor]) -> pd.DataFrame:
+def _cameras(sensors: list[Metashape.Sensor]) -> Columns:
     pixel_sizes = [
         s.pixel_width * 1e-3 if s.pixel_width else np.nan for s in sensors
     ]  # mm -> m
-    return pd.DataFrame({
+    n = len(sensors)
+    model = _METASHAPE_MODEL
+    return {
         "name": [s.label or str(s.key) for s in sensors],
-        "model": pd.array([_METASHAPE_MODEL] * len(sensors), dtype="Int8"),
-        "width": pd.array([s.width for s in sensors], dtype="UInt32"),
-        "height": pd.array([s.height for s in sensors], dtype="UInt32"),
-        "parameters": pd.Series(
-            _blobs([_camera_parameters(s) for s in sensors]) if sensors else [],
-            dtype=object,
-        ),
-        "sensor_pixel_size": pd.Series(pixel_sizes, dtype=np.float64),
-    })
+        "model": np.full(n, model.key),
+        "model_name": [model.name] * n,
+        "parameter_count": np.full(n, model.number_of_parameters),
+        "parameter_description": [model.parameter_description] * n,
+        "width": np.array([s.width for s in sensors], dtype=np.int64),
+        "height": np.array([s.height for s in sensors], dtype=np.int64),
+        "parameters": [np.array(_camera_parameters(s)) for s in sensors],
+        "sensor_pixel_size": np.array(pixel_sizes, dtype=np.float64),
+    }
 
 
 def _antenna(sensor: Metashape.Sensor) -> tuple[Rotation, np.ndarray]:
@@ -554,7 +511,7 @@ def _is_master(sensor: Metashape.Sensor) -> bool:
 
 def _images(
     chunk: Metashape.Chunk, frame: _WorldFrame
-) -> tuple[pd.DataFrame, pd.DataFrame, list[Metashape.Camera]]:
+) -> tuple[Columns, Columns, list[Metashape.Camera]]:
     """cameras, images and the Metashape camera of each image row."""
     import Metashape
 
@@ -571,7 +528,7 @@ def _images(
 
     n = len(aligned)
     if n == 0:
-        return cameras, IMAGES.empty(), aligned
+        return cameras, {}, aligned
     poses = np.array([_matrix(c.transform) for c in aligned]).reshape(n, 4, 4)
     centres = frame.internal_to_cartesian(poses[:, :3, 3])
     camera_to_cartesian = Rotation.from_matrix(
@@ -583,25 +540,22 @@ def _images(
     position_prior, covariance, rotation_prior = _camera_priors(
         chunk, aligned, camera_to_cartesian, centres, frame
     )
-    has_position = ~np.isnan(position_prior).any(axis=1)
-    has_rotation = ~np.isnan(rotation_prior).any(axis=1)
-
     paths = [_image_path(c) or c.label for c in aligned]
-    images = pd.DataFrame({
+    images = {
         "name": [Path(p).name for p in paths],
         "path": paths,
-        "camera_index": pd.array(
-            [sensor_rows[c.sensor.key] for c in aligned], dtype="UInt8"
+        "camera_index": np.array(
+            [sensor_rows[c.sensor.key] for c in aligned], dtype=np.int64
         ),
-        "position": pd.Series(_blobs(position), dtype=object),
-        "position_prior": _optional_blobs(position_prior, has_position),
-        "position_covariance": _optional_blobs(covariance, has_position),
-        "rotation": pd.Series(_blobs(rotation), dtype=object),
-        "rotation_prior": _optional_blobs(rotation_prior, has_rotation),
-        "rotation_covariance": pd.Series([None] * n, dtype=object),
-        "timestamp": _timestamps([_exif_time(c) for c in aligned]),
-        "strip_index": pd.array([pd.NA] * n, dtype="UInt8"),
-    })
+        "position": position,
+        "position_prior": position_prior,
+        "position_covariance": covariance,
+        "rotation": rotation,
+        "rotation_prior": rotation_prior,
+        "timestamp": parse_timestamps(
+            [_exif_time(c) for c in aligned], strict=False
+        ),
+    }
     return cameras, images, aligned
 
 
@@ -622,7 +576,7 @@ def _camera_priors(
 
     n = len(aligned)
     position_prior = np.full((n, 3), np.nan)
-    covariance = np.full((n, 9), np.nan)
+    covariance = np.full((n, 3, 3), np.nan)
     rotation_prior = np.full((n, 3), np.nan)
     reference_crs = getattr(chunk, "camera_crs", None) or chunk.crs
     default_accuracy = chunk.camera_location_accuracy
@@ -707,20 +661,12 @@ def _exif_time(camera: Metashape.Camera) -> str | None:
     return iso
 
 
-def _timestamps(times: list[str | None]) -> pd.Series:
-    """ISO 8601 times as naive UTC; times without a zone are taken as UTC."""
-    parsed = pd.to_datetime(
-        pd.Series(times, dtype=object), utc=True, format="ISO8601", errors="coerce"
-    )
-    return parsed.dt.tz_localize(None).astype("datetime64[us]")
-
-
 # --- tie points ---------------------------------------------------------------
 
 
 def _tie_points(
     chunk: Metashape.Chunk, aligned: list[Metashape.Camera], frame: _WorldFrame
-) -> dict[str, pd.DataFrame]:
+) -> dict[str, Columns]:
     tie_points = chunk.tie_points
     if tie_points is None:
         return {}
@@ -741,15 +687,10 @@ def _tie_points(
     track_colors = [track.color for track in tie_points.tracks]
     point_of_track = np.full(len(track_colors), -1, dtype=np.int64)
     point_of_track[track_ids] = np.arange(len(track_ids))
-    colors: list[bytes | None] = [None] * len(track_ids)
+    points_df: Columns = {"position": frame.to_world(xyz)}
     if len(track_ids) and track_colors and len(track_colors[0]) >= 3:
         rgb = np.array([color[:3] for color in track_colors], dtype=np.float64)
-        colors = _blobs(rgb[track_ids])
-
-    points_df = pd.DataFrame({
-        "position": pd.Series(_blobs(frame.to_world(xyz)), dtype=object),
-        "color": pd.Series(colors, dtype=object),
-    })
+        points_df["color"] = rgb[track_ids]
 
     image_index, point_index, pixels = [], [], []
     for row, camera in enumerate(aligned):
@@ -772,7 +713,7 @@ def _tie_points(
         point_index.append(points_of_row[keep])
         pixels.append(data[keep, :2])
 
-    projections_df = _projections(
+    projections_df = projection_columns(
         AUTO_TIE_PROJECTIONS,
         np.concatenate(image_index) if image_index else np.zeros(0, np.int64),
         np.concatenate(point_index) if point_index else np.zeros(0, np.int64),
@@ -801,14 +742,14 @@ def _marks(
 
 def _marker_projections(
     table: Table, marks: list[list[tuple[int, float, float]]]
-) -> pd.DataFrame:
+) -> Columns:
     image_index, point_index, pixels = [], [], []
     for index, point_marks in enumerate(marks):
         for row, x, y in point_marks:
             image_index.append(row)
             point_index.append(index)
             pixels.append((x, y))
-    return _projections(
+    return projection_columns(
         table,
         np.asarray(image_index, dtype=np.int64),
         np.asarray(point_index, dtype=np.int64),
@@ -818,7 +759,7 @@ def _marker_projections(
 
 def _markers(
     chunk: Metashape.Chunk, image_rows: dict[int, int], frame: _WorldFrame
-) -> dict[str, pd.DataFrame]:
+) -> dict[str, Columns]:
     import Metashape
 
     reference_crs = getattr(chunk, "marker_crs", None) or chunk.crs
@@ -855,7 +796,7 @@ def _markers(
         accuracy = _first_not_none(reference.accuracy, default_accuracy)
         gcp_names.append(marker.label)
         gcp_types.append(
-            GcpType.XYZ_CONTROL if reference.enabled else GcpType.XYZ_CHECK
+            MarkerType.XYZ_CONTROL if reference.enabled else MarkerType.XYZ_CHECK
         )
         gcp_position.append(estimated)
         gcp_prior.append(prior)
@@ -867,37 +808,28 @@ def _markers(
     if unestimated:
         _warn(f"GCPs {unestimated} have no estimated position; it is left empty")
 
-    tables: dict[str, pd.DataFrame] = {}
+    tables: dict[str, Columns] = {}
     if gcp_names:
         n = len(gcp_names)
         position = np.reshape(gcp_position, (n, 3))
         has_position = ~np.isnan(position).any(axis=1)
         world_position = np.full((n, 3), np.nan)
         world_position[has_position] = frame.to_world(position[has_position])
-        tables[GCPS.name] = pd.DataFrame(
-            {
-                "name": gcp_names,
-                "type": pd.array([int(t) for t in gcp_types], dtype="UInt8"),
-                "position": _optional_blobs(world_position, has_position),
-                "position_prior": pd.Series(
-                    _blobs(frame.to_world(np.reshape(gcp_prior, (n, 3)))),
-                    dtype=object,
-                ),
-                "position_covariance": pd.Series(
-                    _blobs(np.reshape(gcp_covariance, (n, 9))), dtype=object
-                ),
-            },
-            columns=[c.name for c in GCPS.columns],
+        tables[MARKERS.name] = {
+            "name": gcp_names,
+            "type": np.array([int(t) for t in gcp_types], dtype=np.int64),
+            "position": world_position,
+            "position_prior": frame.to_world(np.reshape(gcp_prior, (n, 3))),
+            "position_covariance": np.reshape(gcp_covariance, (n, 3, 3)),
+        }
+        tables[MARKER_PROJECTIONS.name] = _marker_projections(
+            MARKER_PROJECTIONS, gcp_marks
         )
-        tables[GCP_PROJECTIONS.name] = _marker_projections(GCP_PROJECTIONS, gcp_marks)
     if mtp_position:
         n = len(mtp_position)
-        tables[MANUAL_TIE_POINTS.name] = pd.DataFrame({
-            "position": pd.Series(
-                _blobs(frame.to_world(np.reshape(mtp_position, (n, 3)))), dtype=object
-            ),
-            "color": pd.Series([None] * n, dtype=object),
-        })
+        tables[MANUAL_TIE_POINTS.name] = {
+            "position": frame.to_world(np.reshape(mtp_position, (n, 3))),
+        }
         tables[MANUAL_TIE_PROJECTIONS.name] = _marker_projections(
             MANUAL_TIE_PROJECTIONS, mtp_marks
         )
@@ -907,7 +839,7 @@ def _markers(
 # --- metadata -----------------------------------------------------------------
 
 
-def _metadata(chunk: Metashape.Chunk, crs: str) -> pd.DataFrame:
+def _metadata(chunk: Metashape.Chunk, crs: str) -> dict[str, str]:
     import Metashape
 
     values = {
@@ -917,11 +849,7 @@ def _metadata(chunk: Metashape.Chunk, crs: str) -> pd.DataFrame:
     }
     # str() first: comparing some Metashape objects with "" raises TypeError.
     values = {k: str(v) for k, v in values.items() if v is not None}
-    values = {k: v for k, v in values.items() if v}
-    return pd.DataFrame({
-        "key": pd.Series(list(values), dtype="str"),
-        "value": pd.Series(list(values.values()), dtype="str"),
-    })
+    return {k: v for k, v in values.items() if v}
 
 
 def _warn(message: str) -> None:

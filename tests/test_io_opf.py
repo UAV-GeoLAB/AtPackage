@@ -8,7 +8,7 @@ from scipy.spatial.transform import Rotation
 from atpackage import AtPackage
 from atpackage.io.opf import read_opf
 from atpackage.rotation import opk_to_camera_rotvec
-from atpackage.schema.enums import CameraDistortionModelType, GcpType
+from atpackage.schema.enums import CameraDistortionModelType, MarkerType
 
 REPO = Path(__file__).resolve().parents[1]
 ZATOR = REPO / "data" / "zator_test_opf"
@@ -38,10 +38,6 @@ INTERNALS = {
 }
 OPK = [[1.0, 2.0, -73.0], [-0.5, 0.3, 108.0]]
 POSITIONS = [[3.0, -88.0, -0.25], [21.0, -82.0, -0.2]]  # processing CRS
-
-
-def blob_array(blobs, length):
-    return np.frombuffer(b"".join(blobs), dtype="<f8").reshape(-1, length)
 
 
 def write_json(path: Path, data) -> None:
@@ -327,6 +323,29 @@ def write_project(
                     ],
                 },
                 {"id": "MTP_UNCALIBRATED", "is_checkpoint": False, "marks": []},
+                # Checkpoint MTPs don't affect the calibration: IMAGE_ONLY.
+                {
+                    "id": "MTP_CHK",
+                    "is_checkpoint": True,
+                    "marks": [
+                        {
+                            "camera_id": CAMERA_IDS[1],
+                            "position_px": [41.0, 42.0],
+                            "accuracy": 1,
+                        },
+                    ],
+                },
+                {
+                    "id": "MTP_CHK_UNCAL",
+                    "is_checkpoint": True,
+                    "marks": [
+                        {
+                            "camera_id": CAMERA_IDS[0],
+                            "position_px": [51.0, 52.0],
+                            "accuracy": 1,
+                        },
+                    ],
+                },
             ],
         },
     )
@@ -363,6 +382,7 @@ def write_project(
                 {"id": "GCP1", "coordinates": [1.01, 2.02, -70.03]},
                 {"id": "CHK1", "coordinates": [4.04, 5.05, -71.06]},
                 {"id": "MTP1", "coordinates": [7.0, 8.0, -72.0]},
+                {"id": "MTP_CHK", "coordinates": [9.0, 10.0, -73.0]},
             ],
         },
     )
@@ -429,7 +449,7 @@ def synthetic(tmp_path):
     path = write_project(tmp_path)
     with pytest.warns(UserWarning) as record:
         data = read_opf(path)
-    return data, tmp_path, [str(w.message) for w in record]
+    return AtPackage.from_package_data(data), tmp_path, [str(w.message) for w in record]
 
 
 def test_skips_what_cannot_be_stored_with_warnings(synthetic):
@@ -439,74 +459,68 @@ def test_skips_what_cannot_be_stored_with_warnings(synthetic):
         "1 tie point observations in skipped cameras dropped",
         "1 GCPs without projected coordinates",
         "GCPs ['UNCAL'] have no calibrated position; it is left empty",
-        "1 gcp_projections in skipped cameras",
+        "1 marker_projections in skipped cameras",
         "1 MTPs without calibrated position",
+        "checkpoint MTPs ['MTP_CHK_UNCAL'] have no calibrated position",
     ]
     for text in expected:
         assert any(text in m for m in messages), (text, messages)
 
 
 def test_crs_and_cameras(synthetic):
-    data, _, _ = synthetic
-    assert data.crs.srs_name.startswith("ETRF2000-PL / CS92")
-    cameras = data.tables["cameras"]
-    assert cameras["name"].tolist() == ["CAM"]
-    assert cameras["model"].tolist() == [
-        CameraDistortionModelType.FULL_OPENCV.value.key
-    ]
-    assert (cameras["width"][0], cameras["height"][0]) == (5280, 3956)
-    assert cameras["sensor_pixel_size"][0] == pytest.approx(3.3e-6)
+    block, _, _ = synthetic
+    assert block.crs.name.startswith("ETRF2000-PL / CS92")
+    cameras = block.cameras
+    assert cameras.name.tolist() == ["CAM"]
+    camera = cameras[0]
+    assert camera.model == CameraDistortionModelType.FULL_OPENCV.value
+    assert (camera.width, camera.height) == (5280, 3956)
+    assert camera.sensor_pixel_size == pytest.approx(3.3e-6)
     np.testing.assert_allclose(
-        blob_array(cameras["parameters"], 12)[0],
+        camera.parameters,
         # Principal point moved to OpenCV's pixel-centre origin.
         [3735.0, 3735.0, 2639.5, 1979.5, -0.1, 0.01, 0.0004, -0.0003, -0.02, 0, 0, 0],
     )
 
 
 def test_images(synthetic):
-    data, root, _ = synthetic
-    images = data.tables["images"]
-    assert images["name"].tolist() == ["IMG_0.JPG", "IMG_1.JPG"]
-    assert images["path"][0] == (root / "images/IMG_0.JPG").resolve().as_posix()
+    block, root, _ = synthetic
+    images = block.images
+    assert images.name.tolist() == ["IMG_0.JPG", "IMG_1.JPG"]
+    assert images[0].path == (root / "images/IMG_0.JPG").resolve().as_posix()
+    np.testing.assert_allclose(images.position, np.array(POSITIONS) - SHIFT)
     np.testing.assert_allclose(
-        blob_array(images["position"], 3), np.array(POSITIONS) - SHIFT
-    )
-    np.testing.assert_allclose(
-        blob_array(images["rotation"], 3), opk_to_camera_rotvec(OPK, degrees=True)
+        images.rotation, opk_to_camera_rotvec(OPK, degrees=True)
     )
     # Priors only for the first capture, which has projected input values.
+    first, second = images
     np.testing.assert_allclose(
-        blob_array(images["position_prior"][:1], 3)[0],
-        np.array([3.1, -88.1, -0.3]) - SHIFT,
+        first.position_prior, np.array([3.1, -88.1, -0.3]) - SHIFT
     )
     np.testing.assert_allclose(
-        blob_array(images["position_covariance"][:1], 9)[0],
-        np.diag([0.02, 0.03, 0.05]).ravel() ** 2,
+        first.position_covariance, np.diag([0.02, 0.03, 0.05]) ** 2
     )
     np.testing.assert_allclose(
-        blob_array(images["rotation_prior"][:1], 3)[0],
-        opk_to_camera_rotvec([0.0, 0.0, -73.5], degrees=True),
+        first.rotation_prior, opk_to_camera_rotvec([0.0, 0.0, -73.5], degrees=True)
     )
-    assert images["position_prior"][1] is None and images["rotation_prior"][1] is None
-    assert images["rotation_covariance"].isna().all()
-    assert str(images["timestamp"][1]) == "2026-05-11 07:10:31"
+    assert second.position_prior is None and second.rotation_prior is None
+    assert np.isnan(images.rotation_covariance).all()
+    assert str(second.timestamp) == "2026-05-11 07:10:31"
 
 
 def test_tie_points_and_observations(synthetic):
-    data, _, _ = synthetic
-    points = data.tables["auto_tie_points"]
-    np.testing.assert_allclose(
-        blob_array(points["position"], 3), np.array(POINTS) - SHIFT, atol=1e-4
-    )
-    np.testing.assert_allclose(blob_array(points["color"], 3), [[10, 20, 30]] * 3)
+    block, _, _ = synthetic
+    points = block.auto_tie_points
+    np.testing.assert_allclose(points.position, np.array(POINTS) - SHIFT, atol=1e-4)
+    np.testing.assert_allclose(points.color, [[10, 20, 30]] * 3)
 
-    projections = data.tables["auto_tie_projections"]
+    projections = block.auto_tie_projections
     got = sorted(
         (int(p), int(i), tuple(xy))
         for p, i, xy in zip(
-            projections["tie_point_index"],
-            projections["image_index"],
-            blob_array(projections["position"], 2),
+            projections.point_index,
+            projections.image_index,
+            projections.position,
             strict=True,
         )
     )
@@ -519,47 +533,53 @@ def test_tie_points_and_observations(synthetic):
 
 
 def test_control_points(synthetic):
-    data, _, _ = synthetic
-    gcps = data.tables["gcps"]
-    assert gcps["name"].tolist() == ["GCP1", "CHK1", "UNCAL"]
-    assert gcps["type"].tolist() == [
-        GcpType.XYZ_CONTROL, GcpType.XYZ_CHECK, GcpType.XYZ_CHECK
+    block, _, _ = synthetic
+    markers = block.markers
+    assert markers.name.tolist() == [
+        "GCP1", "CHK1", "UNCAL", "MTP_CHK", "MTP_CHK_UNCAL"
+    ]
+    assert [g.type for g in markers] == [
+        MarkerType.XYZ_CONTROL, MarkerType.XYZ_CHECK, MarkerType.XYZ_CHECK,
+        MarkerType.IMAGE_ONLY, MarkerType.IMAGE_ONLY,
     ]
     np.testing.assert_allclose(
-        blob_array(gcps["position"][:2], 3),
-        np.array([[1.01, 2.02, -70.03], [4.04, 5.05, -71.06]]) - SHIFT,
+        markers.position[[0, 1, 3]],
+        np.array([[1.01, 2.02, -70.03], [4.04, 5.05, -71.06], [9.0, 10.0, -73.0]])
+        - SHIFT,
     )
-    assert gcps["position"][2] is None  # no calibrated position: not the prior
+    assert markers[2].position is None  # no calibrated position: not the prior
+    assert markers[4].position is None
     np.testing.assert_allclose(
-        blob_array(gcps["position_prior"], 3),
+        markers.position_prior[:3],
         np.array([[1.0, 2.0, -70.0], [4.0, 5.0, -71.0], [6.0, 7.0, -72.0]]) - SHIFT,
     )
     np.testing.assert_allclose(
-        blob_array(gcps["position_covariance"], 9)[0],
-        np.diag([0.01, 0.02, 0.03]).ravel() ** 2,
+        markers[0].position_covariance, np.diag([0.01, 0.02, 0.03]) ** 2
     )
-    marks = data.tables["gcp_projections"]
-    assert marks["gcp_index"].tolist() == [0, 1]
-    assert marks["image_index"].tolist() == [1, 0]
+    for marker in markers[3:]:
+        assert marker.position_prior is None
+        assert marker.position_covariance is None
+    marks = block.marker_projections
+    assert marks.point_index.tolist() == [0, 1, 3, 4]
+    assert marks.image_index.tolist() == [1, 0, 1, 0]
     np.testing.assert_allclose(
-        blob_array(marks["position"], 2), [[10.5, 11.5], [20.5, 21.5]]
+        marks.position, [[10.5, 11.5], [20.5, 21.5], [40.5, 41.5], [50.5, 51.5]]
     )
+    assert markers["GCP1"].projections.images.name.tolist() == ["IMG_1.JPG"]
 
-    mtps = data.tables["manual_tie_points"]
-    np.testing.assert_allclose(
-        blob_array(mtps["position"], 3), [np.array([7.0, 8.0, -72.0]) - SHIFT]
-    )
-    mtp_marks = data.tables["manual_tie_projections"]
-    assert mtp_marks["image_index"].tolist() == [0, 1]
-    assert mtp_marks["tie_point_index"].tolist() == [0, 0]
-    np.testing.assert_allclose(
-        blob_array(mtp_marks["position"], 2), [[30.5, 31.5], [32.5, 33.5]]
-    )
+    mtps = block.manual_tie_points
+    np.testing.assert_allclose(mtps.position, [np.array([7.0, 8.0, -72.0]) - SHIFT])
+    assert np.isnan(mtps.color).all()
+    mtp_marks = block.manual_tie_projections
+    assert mtp_marks.image_index.tolist() == [0, 1]
+    assert mtp_marks.point_index.tolist() == [0, 0]
+    np.testing.assert_allclose(mtp_marks.position, [[30.5, 31.5], [32.5, 33.5]])
+    assert mtps[0].track_length == 2
 
 
 def test_metadata_and_atpackage_round_trip(synthetic, tmp_path):
     data, root, _ = synthetic
-    assert dict(zip(*data.tables["metadata"].T.values, strict=True)) == {
+    assert dict(data.metadata) == {
         "opf.project_id": "project-id",
         "opf.project_name": "Synthetic",
     }
@@ -568,8 +588,11 @@ def test_metadata_and_atpackage_round_trip(synthetic, tmp_path):
     out = tmp_path / "block.at.gpkg"
     block.to_atpackage(out)
     back = AtPackage.from_atpackage(out)
-    assert len(back.tables.auto_tie_projections) == 5
+    assert len(back.auto_tie_projections) == 5
     assert back.crs is not None
+    assert back.markers.type.tolist() == block.markers.type.tolist()
+    assert back.markers["MTP_CHK"].position_prior is None
+    np.testing.assert_array_equal(back.markers.position, block.markers.position)
 
 
 @pytest.mark.filterwarnings("ignore:OPF:UserWarning")
@@ -617,31 +640,28 @@ def project_points(points, position, rotvec, parameters):
 @pytest.mark.skipif(not ZATOR.is_dir(), reason="real OPF test dataset not available")
 def test_real_export_reprojects_tie_points():
     block = AtPackage.from_opf(ZATOR / "project.opf")
-    tables = block.tables
-    assert len(tables.images) == 55
-    assert len(tables.auto_tie_points) == 239486
-    assert len(tables.auto_tie_projections) == 798394
+    assert len(block.images) == 55
+    assert len(block.auto_tie_points) == 239486
+    assert len(block.auto_tie_projections) == 798394
     assert block.crs.to_epsg() is None and "CS2000/18" in block.crs.name
 
-    positions = blob_array(tables.images["position"], 3)
-    priors = blob_array(tables.images["position_prior"], 3)
+    positions = block.images.position
+    priors = block.images.position_prior
     assert np.abs(positions - priors).max() < 1.0  # RTK priors vs calibrated, metres
     assert 5.5e6 < positions[:, 1].min() and 6.6e6 < positions[:, 0].min()  # E, N order
 
-    parameters = blob_array(tables.cameras["parameters"], 12)[0]
-    rotations = blob_array(tables.images["rotation"], 3)
-    points = blob_array(tables.auto_tie_points["position"], 3)
-    projections = tables.auto_tie_projections
-    image_index = projections["image_index"].to_numpy(dtype=np.int64)
-    point_index = projections["tie_point_index"].to_numpy(dtype=np.int64)
-    measured = blob_array(projections["position"], 2)
-    errors = np.empty(len(projections))
-    for image in range(len(tables.images)):
-        sel = image_index == image
+    errors = np.empty(len(block.auto_tie_projections))
+    for image in block.images:
+        projections = image.auto_tie_projections
         predicted = project_points(
-            points[point_index[sel]], positions[image], rotations[image], parameters
+            projections.points.position,
+            image.position,
+            image.rotation,
+            image.camera.parameters,
         )
-        errors[sel] = np.linalg.norm(predicted - measured[sel], axis=1)
+        errors[projections.rows] = np.linalg.norm(
+            predicted - projections.position, axis=1
+        )
     assert np.median(errors) < 0.6
     assert np.sqrt(np.mean(errors**2)) < 1.0
 

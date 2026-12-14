@@ -1,65 +1,91 @@
 import sqlite3
 
 import numpy as np
-import pandas as pd
-import pandera.errors
 import pytest
 
-from atpackage import AtPackage
+from atpackage import AtPackage, ValidationError
 from atpackage.crs import CUSTOM_SRS_ID, as_spatial_ref_sys
 from atpackage.io.atpackage import FILE_EXTENSION, read_atpackage, write_atpackage
 from atpackage.schema.geopackage import SpatialRefSys
-from atpackage.schema.tables import TABLES
+from atpackage.schema.tables import DATA_TABLES
 
 # ETRF2000-PL / CS92 + EVRF2007-PL height: compound, no EPSG code of its own.
 CS92_EVRF = as_spatial_ref_sys("EPSG:2180+9651")
 
 
-def blob(*values: float) -> bytes:
-    return np.asarray(values, dtype="<f8").tobytes()
-
-
 def sample_package() -> AtPackage:
     n = 50  # enough rows to catch reordering
     return AtPackage(
-        cameras=pd.DataFrame({
+        cameras={
             "name": ["cam0", "cam1"],
-            "model": pd.array([1, -2], dtype="Int8"),
-            "width": pd.array([6000, 4000], dtype="UInt32"),
-            "height": pd.array([4000, 3000], dtype="UInt32"),
-            "parameters": [blob(1, 2, 3, 4), blob(1.5)],
+            "model": [1, -2],
+            "model_name": [None, "MY_MODEL"],
+            "parameter_description": [None, "k"],
+            "width": [6000, 4000],
+            "height": [4000, 3000],
+            "parameters": [[1, 2, 3, 4], [1.5]],
             "sensor_pixel_size": [3.76e-6, np.nan],
-        }),
-        images=pd.DataFrame({
+        },
+        images={
             "name": [f"IMG_{i:03d}" for i in range(n)],
             "path": [f"img/{i}.jpg" for i in range(n)],
-            "camera_index": pd.array([i % 2 for i in range(n)], dtype="UInt8"),
-            "position": [blob(637000 + i, 486000, 300) for i in range(n)],
-            "position_prior": [blob(637000, 486000, 300)] + [None] * (n - 1),
-            "position_covariance": [None] * n,
-            "rotation": [blob(np.pi, 0, 0)] * n,
-            "rotation_prior": [None] * n,
-            "rotation_covariance": [blob(*np.eye(3).ravel())] * n,
-            "timestamp": pd.to_datetime(
-                ["2024-05-01T10:00:00.123456"] * (n - 1) + [None]
-            ),
-            "strip_index": pd.array([i // 10 for i in range(n)], dtype="UInt8"),
-        }),
-        gcps=pd.DataFrame({
+            "camera_index": [i % 2 for i in range(n)],
+            "position": [[637000 + i, 486000, 300] for i in range(n)],
+            "position_prior": [[637000, 486000, 300]] + [None] * (n - 1),
+            "rotation": [[np.pi, 0, 0]] * n,
+            "rotation_covariance": [np.eye(3)] * n,
+            "timestamp": ["2024-05-01T10:00:00.123456"] * (n - 1) + [None],
+            "strip_index": [i // 10 for i in range(n)],
+        },
+        auto_tie_points={
+            "position": [[637000, 486000, 100], [637001, 486001, 101]],
+            "color": [[255, 0, 0], None],
+        },
+        auto_tie_projections={
+            "image_index": [0, 1, 1],
+            "tie_point_index": [1, 0, 1],
+            "position": [[1, 2], [3, 4], [5, 6]],
+        },
+        markers={
             "name": ["GCP1", "UNADJUSTED"],
-            "type": pd.array([0, 3], dtype="UInt8"),
-            "position": [blob(637050, 486010, 100), None],
-            "position_prior": [blob(637050, 486010, 100), blob(637060, 486020, 101)],
-            "position_covariance": [blob(*np.eye(3).ravel())] * 2,
-        }),
-        gcp_projections=pd.DataFrame({
-            "image_index": pd.array([3, 1], dtype="UInt32"),
-            "gcp_index": pd.array([0, 0], dtype="Int64"),
-            "position": [blob(10.5, 20.5), blob(30.5, 40.5)],
-        }),
+            "type": [0, 3],
+            "position": [[637050, 486010, 100], None],
+            "position_prior": [[637050, 486010, 100], [637060, 486020, 101]],
+            "position_covariance": [np.eye(3)] * 2,
+        },
+        marker_projections={
+            "image_index": [3, 1],
+            "marker_index": [0, 0],
+            "position": [[10.5, 20.5], [30.5, 40.5]],
+        },
         crs=CS92_EVRF,
         metadata={"project": "Warsaw 2024", "operator": "survey team"},
     )
+
+
+def assert_columns_equal(actual: dict, expected: dict, table: str) -> None:
+    assert list(actual) == list(expected), table
+    for name, values in expected.items():
+        got = actual[name]
+        where = f"{table}.{name}"
+        if isinstance(values, np.ma.MaskedArray):
+            assert isinstance(got, np.ma.MaskedArray), where
+            assert got.tolist() == values.tolist(), where
+        elif values.dtype == object and len(values) and isinstance(
+            values[0], np.ndarray
+        ):
+            assert [v.tolist() for v in got] == [v.tolist() for v in values], where
+        else:
+            np.testing.assert_array_equal(got, values, err_msg=where)
+        assert got.dtype == values.dtype, where
+
+
+def assert_blocks_equal(actual: AtPackage, expected: AtPackage, names=None) -> None:
+    for table in DATA_TABLES:
+        if names is None or table.name in names:
+            assert_columns_equal(
+                actual.columns(table.name), expected.columns(table.name), table.name
+            )
 
 
 def test_round_trip(tmp_path):
@@ -68,9 +94,10 @@ def test_round_trip(tmp_path):
     original.to_atpackage(path)
     loaded = AtPackage.from_atpackage(path)
 
-    for name, df in original._raw_tables.as_dict().items():
-        pd.testing.assert_frame_equal(loaded._raw_tables.as_dict()[name], df, obj=name)
+    assert_blocks_equal(loaded, original)
+    assert dict(loaded.metadata) == dict(original.metadata)
     assert loaded._crs == CS92_EVRF
+    assert loaded.cameras[1].model.name == "MY_MODEL"
 
 
 def test_written_file_has_gis_layers(tmp_path):
@@ -78,7 +105,7 @@ def test_written_file_has_gis_layers(tmp_path):
     sample_package().to_atpackage(path)
     with sqlite3.connect(path) as con:
         assert con.execute("SELECT count(*) FROM gis_images").fetchone() == (50,)
-        assert con.execute("SELECT count(*) FROM gis_gcps").fetchone() == (2,)
+        assert con.execute("SELECT count(*) FROM gis_markers").fetchone() == (2,)
     assert list(tmp_path.iterdir()) == [path]  # temporary file removed
 
 
@@ -86,8 +113,11 @@ def test_empty_package_round_trip(tmp_path):
     path = tmp_path / "empty.at.gpkg"
     AtPackage().to_atpackage(path)
     data = read_atpackage(path)
-    assert set(data.tables) == {t.name for t in TABLES}
-    assert all(df.empty for df in data.tables.values())
+    assert set(data.tables) == {t.name for t in DATA_TABLES}
+    assert all(
+        len(column) == 0 for table in data.tables.values() for column in table.values()
+    )
+    assert data.metadata == {}
     assert data.crs.srs_id == -1
 
 
@@ -103,22 +133,29 @@ def test_existing_file_needs_overwrite(tmp_path):
     with pytest.raises(FileExistsError):
         sample_package().to_atpackage(path)
     sample_package().to_atpackage(path, overwrite=True)
-    assert len(AtPackage.from_atpackage(path).tables.images) == 50
+    assert len(AtPackage.from_atpackage(path).images) == 50
 
 
 def test_failed_write_keeps_existing_file(tmp_path):
     path = tmp_path / "block.at.gpkg"
     sample_package().to_atpackage(path)
-    bad = {"images": pd.DataFrame({"name": ["x"]})}  # fails validation
-    with pytest.raises(Exception):  # noqa: B017
+    bad = {"images": {"name": ["x"]}}  # fails validation
+    with pytest.raises(ValidationError):
         write_atpackage(path, bad, overwrite=True)
-    assert len(AtPackage.from_atpackage(path).tables.images) == 50
+    assert len(AtPackage.from_atpackage(path).images) == 50
     assert list(tmp_path.iterdir()) == [path]
+
+
+def test_write_checks_references(tmp_path):
+    columns = sample_package().columns("marker_projections")
+    with pytest.raises(ValidationError, match="refers to missing rows of images"):
+        write_atpackage(tmp_path / "x.at.gpkg", {"marker_projections": columns})
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_unknown_table_is_refused(tmp_path):
     with pytest.raises(ValueError, match="Unknown tables"):
-        write_atpackage(tmp_path / "x.at.gpkg", {"photos": pd.DataFrame()})
+        write_atpackage(tmp_path / "x.at.gpkg", {"photos": {}})
 
 
 def test_reading_other_files_fails(tmp_path):
@@ -150,7 +187,7 @@ def test_file_stores_crs_and_version_in_metadata(tmp_path):
         ).fetchone()
     con.close()
     assert rows == {
-        "atpackage.format_version": "0.5",
+        "atpackage.format_version": "0.7",
         "atpackage.srs_id": str(CUSTOM_SRS_ID),
         "project": "Warsaw 2024",
         "operator": "survey team",
@@ -162,16 +199,11 @@ def test_file_stores_crs_and_version_in_metadata(tmp_path):
 def test_user_metadata_excludes_reserved_keys_after_read(tmp_path):
     path = tmp_path / "block.at.gpkg"
     sample_package().to_atpackage(path)
-    metadata = AtPackage.from_atpackage(path).tables.metadata
-    assert dict(zip(metadata["key"], metadata["value"], strict=True)) == {
+    metadata = AtPackage.from_atpackage(path).metadata
+    assert dict(metadata) == {
         "project": "Warsaw 2024",
         "operator": "survey team",
     }
-
-
-def test_metadata_accepts_dataframe():
-    df = pd.DataFrame({"key": ["a"], "value": ["1"]})
-    assert AtPackage(metadata=df).tables.metadata["value"].tolist() == ["1"]
 
 
 @pytest.mark.parametrize(
@@ -179,12 +211,15 @@ def test_metadata_accepts_dataframe():
     [
         {"atpackage.format_version": "9"},  # reserved
         {"": "empty key"},
-        pd.DataFrame({"key": ["a", "a"], "value": ["1", "2"]}),  # duplicate
+        {"a": 1},  # not text
     ],
 )
 def test_invalid_metadata_is_refused(metadata):
-    with pytest.raises((ValueError, pandera.errors.SchemaError)):
+    with pytest.raises(ValidationError):
         AtPackage(metadata=metadata)
+    block = AtPackage()
+    with pytest.raises(ValidationError):
+        block.metadata.update(metadata)
 
 
 def test_unsupported_format_version_is_refused(tmp_path):
@@ -222,26 +257,25 @@ def test_same_authority_srs_reuses_existing_row(tmp_path):
 def test_write_selected_tables(tmp_path):
     path = tmp_path / "block.at.gpkg"
     block = sample_package()
-    block.to_atpackage(path, tables={"cameras", "images", "gcps"})
-    data = read_atpackage(path)
+    block.to_atpackage(path, tables={"cameras", "images", "markers"})
+    loaded = AtPackage.from_atpackage(path)
 
-    for name in ("cameras", "images", "gcps", "metadata"):
-        pd.testing.assert_frame_equal(
-            data.tables[name], getattr(block.tables, name)
-        )
-    assert data.tables["gcp_projections"].empty
-    assert data.tables["auto_tie_points"].empty
-    assert data.crs == block._crs
+    assert_blocks_equal(loaded, block, {"cameras", "images", "markers"})
+    assert dict(loaded.metadata) == dict(block.metadata)
+    assert len(loaded.marker_projections) == 0
+    assert len(loaded.auto_tie_points) == 0
+    assert loaded._crs == block._crs
 
 
 def test_write_selected_tables_adds_dependencies(tmp_path):
     path = tmp_path / "block.at.gpkg"
     block = sample_package()
-    block.to_atpackage(path, tables={"gcp_projections"})
+    block.to_atpackage(path, tables={"marker_projections"})
     data = read_atpackage(path)
 
-    for name in ("gcp_projections", "gcps", "images", "cameras"):
-        assert len(data.tables[name]) == len(getattr(block.tables, name)) > 0
+    for name in ("marker_projections", "markers", "images", "cameras"):
+        assert len(data.tables[name]["image_index" if name == "marker_projections"
+                                     else "name"]) == len(block.table(name)) > 0
 
 
 @pytest.mark.parametrize(

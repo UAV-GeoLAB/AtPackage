@@ -2,7 +2,6 @@ import dataclasses
 import sqlite3
 
 import numpy as np
-import pandas as pd
 import pytest
 from pyproj import CRS, Transformer
 from pyproj.crs import CompoundCRS
@@ -19,10 +18,11 @@ from atpackage.crs import (
     world_to_ecef,
 )
 from atpackage.io.atpackage import read_atpackage
-from atpackage.io.atpackage._gis import gis_gcps_frame, gis_images_frame
+from atpackage.io.atpackage._gis import gis_images_columns, gis_markers_columns
 from atpackage.rotation import ecef_to_enu
 from atpackage.schema.geopackage import UNDEFINED, UNDEFINED_CARTESIAN, WGS84
-from atpackage.schema.tables import GCPS, IMAGES
+from atpackage.schema.tables import IMAGES, MARKERS
+from atpackage.schema.validation import normalize_table
 
 ECEF = as_spatial_ref_sys("EPSG:4978")
 CS92 = as_spatial_ref_sys("EPSG:2180")
@@ -60,39 +60,38 @@ CAMERA_ENU = np.array(_ECEF_TO_TOPO.transform(*CAMERA_ECEF))
 NADIR_NORTH_UP_ENU = Rotation.from_rotvec([np.pi, 0, 0])
 
 
-def blob(*values: float) -> bytes:
-    return np.asarray(values, dtype="<f8").tobytes()
-
-
 def camera_rotvec_ecef(camera_to_enu: Rotation) -> np.ndarray:
     enu_to_ecef = ecef_to_enu(LON, LAT, degrees=True).inv()
     return (enu_to_ecef * camera_to_enu).as_rotvec()
 
 
-def ecef_images(rotvec) -> pd.DataFrame:
-    return IMAGES.schema.validate(pd.DataFrame({
+ONE_CAMERA = {
+    "name": ["cam"],
+    "model": [0],
+    "width": [6000],
+    "height": [4000],
+    "parameters": [[4000.0, 2999.5, 1999.5]],
+}
+
+
+def ecef_images(rotvec, position=CAMERA_ECEF) -> dict:
+    return normalize_table(IMAGES, {
         "name": ["IMG_1"],
         "path": ["a.jpg"],
-        "camera_index": pd.array([0], dtype="UInt8"),
-        "position": [blob(*CAMERA_ECEF)],
-        "position_prior": [None],
-        "position_covariance": [None],
-        "rotation": [blob(*rotvec)],
-        "rotation_prior": [None],
-        "rotation_covariance": [None],
-        "timestamp": pd.Series([pd.NaT], dtype="datetime64[us]"),
-        "strip_index": pd.array([None], dtype="UInt8"),
-    }))
+        "camera_index": [0],
+        "position": [position],
+        "rotation": [rotvec],
+    })
 
 
-def ecef_gcps() -> pd.DataFrame:
-    return GCPS.schema.validate(pd.DataFrame({
+def ecef_gcps() -> dict:
+    return normalize_table(MARKERS, {
         "name": ["GCP1"],
-        "type": pd.array([0], dtype="UInt8"),
-        "position": [blob(*CAMERA_ECEF)],
-        "position_prior": [blob(*CAMERA_ECEF)],
-        "position_covariance": [blob(*np.eye(3).ravel())],
-    }))
+        "type": [0],
+        "position": [CAMERA_ECEF],
+        "position_prior": [CAMERA_ECEF],
+        "position_covariance": [np.eye(3)],
+    })
 
 
 # --- CRS definitions ----------------------------------------------------------
@@ -193,27 +192,28 @@ def test_geocentric_positions_become_lon_lat_h():
 
 
 def test_geocentric_image_opk_is_in_local_enu():
-    gis = gis_images_frame(ecef_images(camera_rotvec_ecef(NADIR_NORTH_UP_ENU)), ECEF)
-    row = gis.iloc[0]
+    gis = gis_images_columns(ecef_images(camera_rotvec_ecef(NADIR_NORTH_UP_ENU)), ECEF)
     np.testing.assert_allclose(
-        [row.position_x, row.position_y, row.position_z], [LON, LAT, H], atol=1e-6
+        [gis[f"position_{axis}"][0] for axis in "xyz"], [LON, LAT, H], atol=1e-6
     )
     np.testing.assert_allclose(
-        [row.rotation_omega, row.rotation_phi, row.rotation_kappa], 0, atol=1e-9
+        [gis[f"rotation_{angle}"][0] for angle in ("omega", "phi", "kappa")],
+        0,
+        atol=1e-9,
     )
 
 
 def test_geocentric_image_kappa():
     # Turn the nadir camera 30 deg about the local vertical.
     turned = Rotation.from_euler("z", 30, degrees=True) * NADIR_NORTH_UP_ENU
-    gis = gis_images_frame(ecef_images(camera_rotvec_ecef(turned)), ECEF)
-    np.testing.assert_allclose(gis["rotation_kappa"].iloc[0], 30, atol=1e-9)
+    gis = gis_images_columns(ecef_images(camera_rotvec_ecef(turned)), ECEF)
+    np.testing.assert_allclose(gis["rotation_kappa"][0], 30, atol=1e-9)
 
 
 def test_geocentric_gcps_become_lon_lat_h():
-    gis = gis_gcps_frame(ecef_gcps(), ECEF)
+    gis = gis_markers_columns(ecef_gcps(), ECEF)
     np.testing.assert_allclose(
-        gis[["position_prior_x", "position_prior_y", "position_prior_z"]].iloc[0],
+        [gis[f"position_prior_{axis}"][0] for axis in "xyz"],
         [LON, LAT, H],
         atol=1e-6,
     )
@@ -226,7 +226,10 @@ def test_geocentric_package_file(tmp_path):
     path = tmp_path / "ecef.at.gpkg"
     rotvec = camera_rotvec_ecef(NADIR_NORTH_UP_ENU)
     AtPackage(
-        images=ecef_images(rotvec), gcps=ecef_gcps(), crs="EPSG:4978"
+        cameras=ONE_CAMERA,
+        images=ecef_images(rotvec),
+        markers=ecef_gcps(),
+        crs="EPSG:4978",
     ).to_atpackage(path)
 
     with sqlite3.connect(path) as con:
@@ -236,14 +239,14 @@ def test_geocentric_package_file(tmp_path):
         metadata = dict(con.execute("SELECT key, value FROM metadata"))
         stored_lon = con.execute("SELECT position_x FROM gis_images").fetchone()[0]
     con.close()
-    assert layer_srs == {"gis_images": 4326, "gis_gcps": 4326}
+    assert layer_srs == {"gis_images": 4326, "gis_markers": 4326}
     assert metadata["atpackage.srs_id"] == "4978"
     assert stored_lon == pytest.approx(LON, abs=1e-9)
 
     # The data tables keep the ECEF coordinates.
     data = read_atpackage(path)
     assert data.crs.srs_id == 4978
-    position = np.frombuffer(data.tables["images"]["position"].iloc[0])
+    position = data.tables["images"]["position"][0]
     np.testing.assert_array_equal(position, CAMERA_ECEF)
 
 
@@ -293,23 +296,21 @@ def test_topocentric_and_geocentric_blocks_give_the_same_gis_layer():
     ecef_to_topo = ecef_to_enu(ORIGIN_LON, ORIGIN_LAT, degrees=True)
     rotvec_ecef = camera_rotvec_ecef(turned)
     rotvec_enu = (ecef_to_topo * Rotation.from_rotvec(rotvec_ecef)).as_rotvec()
-    images_enu = ecef_images(rotvec_enu)
-    images_enu["position"] = [blob(*CAMERA_ENU)]
+    images_enu = ecef_images(rotvec_enu, CAMERA_ENU)
 
-    gis_ecef = gis_images_frame(ecef_images(rotvec_ecef), ECEF)
-    gis_enu = gis_images_frame(images_enu, ENU)
-    columns = ["position_x", "position_y", "position_z"]
-    np.testing.assert_allclose(gis_enu[columns], gis_ecef[columns], atol=1e-6)
-    angles = ["rotation_omega", "rotation_phi", "rotation_kappa"]
-    np.testing.assert_allclose(gis_enu[angles], gis_ecef[angles], atol=1e-7)
-    np.testing.assert_allclose(gis_enu["rotation_kappa"].iloc[0], 30, atol=1e-7)
+    gis_ecef = gis_images_columns(ecef_images(rotvec_ecef), ECEF)
+    gis_enu = gis_images_columns(images_enu, ENU)
+    for column in ("position_x", "position_y", "position_z"):
+        np.testing.assert_allclose(gis_enu[column], gis_ecef[column], atol=1e-6)
+    for angle in ("rotation_omega", "rotation_phi", "rotation_kappa"):
+        np.testing.assert_allclose(gis_enu[angle], gis_ecef[angle], atol=1e-7)
+    np.testing.assert_allclose(gis_enu["rotation_kappa"][0], 30, atol=1e-7)
 
 
 def test_topocentric_package_file(tmp_path):
     path = tmp_path / "enu.at.gpkg"
-    images = ecef_images(NADIR_NORTH_UP_ENU.as_rotvec())
-    images["position"] = [blob(*CAMERA_ENU)]
-    AtPackage(images=images, crs=ENU_WKT2).to_atpackage(path)
+    images = ecef_images(NADIR_NORTH_UP_ENU.as_rotvec(), CAMERA_ENU)
+    AtPackage(cameras=ONE_CAMERA, images=images, crs=ENU_WKT2).to_atpackage(path)
 
     with sqlite3.connect(path) as con:
         block_row = con.execute(

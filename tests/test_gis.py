@@ -2,14 +2,13 @@ import sqlite3
 import struct
 
 import numpy as np
-import pandas as pd
 import pytest
 
 from atpackage.io.atpackage._gis import (
-    gis_gcps_frame,
-    gis_images_frame,
-    write_gis_gcps,
+    gis_images_columns,
+    gis_markers_columns,
     write_gis_images,
+    write_gis_markers,
 )
 from atpackage.schema.geopackage import (
     APPLICATION_ID,
@@ -18,47 +17,49 @@ from atpackage.schema.geopackage import (
     SpatialRefSys,
 )
 from atpackage.schema.tables import (
-    GCPS,
-    GIS_GCPS,
     GIS_IMAGES,
+    GIS_MARKERS,
     GIS_TABLES,
     IMAGES,
+    MARKERS,
     create_all,
 )
+from atpackage.schema.validation import normalize_table
 
 PUWG_1992 = SpatialRefSys("ETRF2000-PL / CS92", 2180, "EPSG", 2180, "PROJCS[...]")
 
 
-def blob(*values: float) -> bytes:
-    return np.asarray(values, dtype="<f8").tobytes()
-
-
-def images_frame() -> pd.DataFrame:
-    return IMAGES.schema.validate(pd.DataFrame({
+def images_columns() -> dict:
+    return normalize_table(IMAGES, {
         "name": ["nadir", "south_up"],
         "path": ["a.jpg", "b.jpg"],
-        "camera_index": pd.array([0, 0], dtype="UInt8"),
-        "position": [blob(500000, 5800000, 300), blob(500100, 5800050, 301.5)],
-        "position_prior": [None, None],
-        "position_covariance": [None, None],
+        "camera_index": [0, 0],
+        "position": [[500000, 5800000, 300], [500100, 5800050, 301.5]],
         # Both nadir. pi about X: image top points north (+Y) -> kappa 0.
         # pi about Y: camera y (down) -> +Y, so image top points south -> kappa 180.
-        "rotation": [blob(np.pi, 0, 0), blob(0, np.pi, 0)],
-        "rotation_prior": [None, None],
-        "rotation_covariance": [None, None],
-        "timestamp": pd.to_datetime(["2024-05-01T10:00:00.250", None]),
-        "strip_index": pd.array([1, None], dtype="UInt8"),
-    }))
+        "rotation": [[np.pi, 0, 0], [0, np.pi, 0]],
+        "timestamp": ["2024-05-01T10:00:00.250", None],
+        "strip_index": [1, None],
+    })
 
 
-def gcps_frame() -> pd.DataFrame:
-    return GCPS.schema.validate(pd.DataFrame({
+def markers_columns() -> dict:
+    return normalize_table(MARKERS, {
         "name": ["GCP1", "CHK1"],
-        "type": pd.array([0, 3], dtype="UInt8"),
-        "position": [blob(500010.0, 5800020.0, 101.0), blob(500090.0, 5800080.0, 99.0)],
-        "position_prior": [blob(500010.1, 5800020.1, 101.1), blob(500090, 5800080, 99)],
-        "position_covariance": [blob(*np.eye(3).ravel())] * 2,
-    }))
+        "type": [0, 3],
+        "position": [[500010.0, 5800020.0, 101.0], [500090.0, 5800080.0, 99.0]],
+        "position_prior": [[500010.1, 5800020.1, 101.1], [500090, 5800080, 99]],
+        "position_covariance": [np.eye(3)] * 2,
+    })
+
+
+def assert_layer_equal(actual: dict, expected: dict) -> None:
+    assert list(actual) == list(expected)
+    for name, values in expected.items():
+        if isinstance(values, np.ma.MaskedArray):
+            assert actual[name].tolist() == values.tolist(), name
+        else:
+            np.testing.assert_array_equal(actual[name], values, err_msg=name)
 
 
 @pytest.fixture
@@ -78,49 +79,67 @@ def decode_point_z(geom: bytes) -> tuple[int, tuple[float, float, float]]:
 
 
 def test_gis_images_values():
-    gis = gis_images_frame(images_frame(), PUWG_1992)
-    assert list(gis.columns) == [c.name for c in GIS_IMAGES.columns]
+    gis = gis_images_columns(images_columns(), PUWG_1992)
+    assert list(gis) == GIS_IMAGES.column_names
     assert gis["position_x"].tolist() == [500000.0, 500100.0]
     assert gis["position_z"].tolist() == [300.0, 301.5]
-    np.testing.assert_allclose(
-        gis[["rotation_omega", "rotation_phi"]].to_numpy(), 0.0, atol=1e-12
-    )
-    np.testing.assert_allclose(gis["rotation_kappa"].iloc[0], 0.0, atol=1e-12)
-    np.testing.assert_allclose(abs(gis["rotation_kappa"].iloc[1]), 180.0, atol=1e-12)
-    assert gis["strip_index"].dtype == "UInt8"
-    assert pd.isna(gis["strip_index"].iloc[1])
-    assert decode_point_z(gis["geom"].iloc[1]) == (2180, (500100.0, 5800050.0, 301.5))
+    np.testing.assert_allclose(gis["rotation_omega"], 0.0, atol=1e-12)
+    np.testing.assert_allclose(gis["rotation_phi"], 0.0, atol=1e-12)
+    np.testing.assert_allclose(gis["rotation_kappa"][0], 0.0, atol=1e-12)
+    np.testing.assert_allclose(abs(gis["rotation_kappa"][1]), 180.0, atol=1e-12)
+    assert gis["strip_index"].dtype == np.uint8
+    assert gis["strip_index"].tolist() == [1, None]
+    assert decode_point_z(gis["geom"][1]) == (2180, (500100.0, 5800050.0, 301.5))
 
 
-def test_gis_gcps_values():
-    gis = gis_gcps_frame(gcps_frame(), PUWG_1992)
-    assert list(gis.columns) == [c.name for c in GIS_GCPS.columns]
+def test_gis_markers_values():
+    gis = gis_markers_columns(markers_columns(), PUWG_1992)
+    assert list(gis) == GIS_MARKERS.column_names
     assert gis["type"].tolist() == [0, 3]
     assert gis["position_prior_x"].tolist() == [500010.1, 500090.0]
-    assert decode_point_z(gis["geom"].iloc[0]) == (2180, (500010.0, 5800020.0, 101.0))
+    assert decode_point_z(gis["geom"][0]) == (2180, (500010.0, 5800020.0, 101.0))
 
 
-def test_gis_gcp_without_position_is_drawn_at_prior(con):
-    gcps = gcps_frame()
-    gcps.loc[1, "position"] = None
-    gis = gis_gcps_frame(GCPS.schema.validate(gcps), PUWG_1992)
-    assert gis["position_x"].isna().tolist() == [False, True]
+def test_gis_marker_without_position_is_drawn_at_prior(con):
+    markers = markers_columns()
+    markers["position"][1] = np.nan
+    gis = gis_markers_columns(markers, PUWG_1992)
+    assert np.isnan(gis["position_x"]).tolist() == [False, True]
     assert gis["position_prior_x"].tolist() == [500010.1, 500090.0]
-    assert decode_point_z(gis["geom"].iloc[1]) == (2180, (500090.0, 5800080.0, 99.0))
+    assert decode_point_z(gis["geom"][1]) == (2180, (500090.0, 5800080.0, 99.0))
 
-    write_gis_gcps(con, gcps, PUWG_1992)
-    stored = GIS_GCPS.read(con)
-    pd.testing.assert_frame_equal(stored, gis)
+    write_gis_markers(con, markers, PUWG_1992)
+    assert_layer_equal(GIS_MARKERS.read(con), gis)
     extent = con.execute(
         "SELECT min_x, min_y, max_x, max_y FROM gpkg_contents"
-        " WHERE table_name = 'gis_gcps'"
+        " WHERE table_name = 'gis_markers'"
     ).fetchone()
     assert extent == (500010.0, 5800020.0, 500090.0, 5800080.0)
 
 
-def test_gis_frames_from_empty_tables():
-    assert gis_images_frame(IMAGES.empty(), UNDEFINED_CARTESIAN).empty
-    assert gis_gcps_frame(GCPS.empty(), UNDEFINED_CARTESIAN).empty
+def test_gis_image_only_markers(con):
+    markers = normalize_table(MARKERS, {
+        "name": ["GCP1", "IMG_A", "IMG_B"],
+        "type": [0, 6, 6],
+        # IMG_B has no position yet: nothing to draw, so it's left out.
+        "position": [[500010.0, 5800020.0, 101.0], [500050, 5800060, 100], None],
+        "position_prior": [[500010.1, 5800020.1, 101.1], None, None],
+        "position_covariance": [np.eye(3), None, None],
+    })
+    gis = gis_markers_columns(markers, PUWG_1992)
+    assert gis["name"].tolist() == ["GCP1", "IMG_A"]
+    assert gis["type"].tolist() == [0, 6]
+    assert np.isnan(gis["position_prior_x"]).tolist() == [False, True]
+    assert decode_point_z(gis["geom"][1]) == (2180, (500050.0, 5800060.0, 100.0))
+
+    write_gis_markers(con, markers, PUWG_1992)
+    assert_layer_equal(GIS_MARKERS.read(con), gis)
+
+
+def test_gis_layers_from_empty_tables():
+    images = gis_images_columns(IMAGES.empty(), UNDEFINED_CARTESIAN)
+    markers = gis_markers_columns(MARKERS.empty(), UNDEFINED_CARTESIAN)
+    assert all(len(v) == 0 for v in (*images.values(), *markers.values()))
 
 
 def test_file_is_a_geopackage(con):
@@ -140,16 +159,16 @@ def test_file_is_a_geopackage(con):
         "SELECT table_name, data_type, srs_id FROM gpkg_contents ORDER BY table_name"
     ).fetchall()
     assert contents == [
-        ("gis_gcps", "features", 2180),
         ("gis_images", "features", 2180),
+        ("gis_markers", "features", 2180),
     ]
     columns = con.execute(
         "SELECT table_name, column_name, geometry_type_name, srs_id, z, m"
         " FROM gpkg_geometry_columns ORDER BY table_name"
     ).fetchall()
     assert columns == [
-        ("gis_gcps", "geom", "POINT", 2180, 1, 0),
         ("gis_images", "geom", "POINT", 2180, 1, 0),
+        ("gis_markers", "geom", "POINT", 2180, 1, 0),
     ]
     assert con.execute("PRAGMA foreign_key_check").fetchall() == []
     assert con.execute("PRAGMA integrity_check").fetchone() == ("ok",)
@@ -168,10 +187,12 @@ def test_gis_columns_use_geopackage_types(con, table):
 
 
 def test_write_gis_images(con):
-    write_gis_images(con, images_frame(), PUWG_1992)
-    write_gis_images(con, images_frame(), PUWG_1992)  # replaces, doesn't append
+    write_gis_images(con, images_columns(), PUWG_1992)
+    write_gis_images(con, images_columns(), PUWG_1992)  # replaces, doesn't append
     stored = GIS_IMAGES.read(con)
-    pd.testing.assert_frame_equal(stored, gis_images_frame(images_frame(), PUWG_1992))
+    expected = gis_images_columns(images_columns(), PUWG_1992)
+    # The GeoPackage DATETIME keeps milliseconds only.
+    assert_layer_equal(stored, expected)
     timestamps = con.execute("SELECT timestamp FROM gis_images ORDER BY fid").fetchall()
     assert timestamps == [("2024-05-01T10:00:00.250Z",), (None,)]
     extent = con.execute(
@@ -181,22 +202,23 @@ def test_write_gis_images(con):
     assert extent == (500000.0, 5800000.0, 500100.0, 5800050.0)
 
 
-def test_write_gis_gcps(con):
-    write_gis_gcps(con, gcps_frame(), PUWG_1992)
-    stored = GIS_GCPS.read(con)
-    pd.testing.assert_frame_equal(stored, gis_gcps_frame(gcps_frame(), PUWG_1992))
+def test_write_gis_markers(con):
+    write_gis_markers(con, markers_columns(), PUWG_1992)
+    assert_layer_equal(
+        GIS_MARKERS.read(con), gis_markers_columns(markers_columns(), PUWG_1992)
+    )
     extent = con.execute(
         "SELECT min_x, min_y, max_x, max_y FROM gpkg_contents"
-        " WHERE table_name = 'gis_gcps'"
+        " WHERE table_name = 'gis_markers'"
     ).fetchone()
     assert extent == (500010.0, 5800020.0, 500090.0, 5800080.0)
 
 
 def test_write_empty_layer_clears_extent(con):
-    write_gis_gcps(con, gcps_frame(), PUWG_1992)
-    write_gis_gcps(con, GCPS.empty(), PUWG_1992)
-    assert GIS_GCPS.read(con).empty
+    write_gis_markers(con, markers_columns(), PUWG_1992)
+    write_gis_markers(con, MARKERS.empty(), PUWG_1992)
+    assert len(GIS_MARKERS.read(con)["name"]) == 0
     extent = con.execute(
-        "SELECT min_x FROM gpkg_contents WHERE table_name = 'gis_gcps'"
+        "SELECT min_x FROM gpkg_contents WHERE table_name = 'gis_markers'"
     ).fetchone()
     assert extent == (None,)

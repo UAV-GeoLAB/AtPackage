@@ -5,10 +5,9 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
-import pandas as pd
-
 from ...schema.geopackage import APPLICATION_ID, SpatialRefSys, read_spatial_ref_sys
 from ...schema.tables import (
+    DATA_TABLES,
     FORMAT_VERSION,
     GIS_IMAGES,
     METADATA,
@@ -23,7 +22,7 @@ def read_atpackage(path: str | os.PathLike[str]) -> PackageData:
     """Read the package tables and CRSs from an atpackage file.
 
     The GIS layers are derived data and are not read back. Reserved metadata
-    keys are interpreted and removed from the returned metadata table.
+    keys are interpreted and left out of the returned metadata.
     """
     path = Path(path)
     if not path.is_file():
@@ -31,12 +30,15 @@ def read_atpackage(path: str | os.PathLike[str]) -> PackageData:
     uri = path.resolve().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True)) as con:
         _check_atpackage(con, path)
-        tables = {table.name: table.read(con) for table in TABLES}
-        user_metadata, reserved = _split_metadata(tables[METADATA.name])
-        tables[METADATA.name] = user_metadata
-        _check_version(reserved, path)
+        tables = {table.name: table.read(con) for table in DATA_TABLES}
+        metadata = METADATA.read(con)
+        pairs = zip(metadata["key"].tolist(), metadata["value"].tolist(), strict=True)
+        user, reserved = {}, {}
+        for key, value in pairs:
+            is_reserved = key.startswith(RESERVED_METADATA_PREFIX)
+            (reserved if is_reserved else user)[key] = value
         crs = _crs(con, reserved, path)
-    return PackageData(tables, crs)
+    return PackageData(tables, user, crs)
 
 
 def _check_atpackage(con: sqlite3.Connection, path: Path) -> None:
@@ -46,27 +48,32 @@ def _check_atpackage(con: sqlite3.Connection, path: Path) -> None:
         raise ValueError(f"{path} is not an atpackage file: {error}") from error
     if application_id != APPLICATION_ID:
         raise ValueError(f"{path} is not an atpackage file (not a GeoPackage)")
+    # Before the tables: an older version has other table names.
+    _check_version(con, path)
     present = {row[0] for row in con.execute("SELECT name FROM sqlite_master")}
     missing = [t.name for t in (*TABLES, GIS_IMAGES) if t.name not in present]
     if missing:
         raise ValueError(f"{path} is not an atpackage file (missing {missing})")
 
 
-def _split_metadata(metadata: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, str]]:
-    is_reserved = metadata["key"].str.startswith(RESERVED_METADATA_PREFIX)
-    reserved = metadata[is_reserved]
-    user = metadata[~is_reserved].reset_index(drop=True)
-    return user, dict(zip(reserved["key"], reserved["value"], strict=True))
-
-
-def _check_version(reserved: dict[str, str], path: Path) -> None:
-    version = reserved.get(MetadataKey.FORMAT_VERSION)
-    if version is None:
-        raise ValueError(f"{path}: no {MetadataKey.FORMAT_VERSION} in metadata")
-    if version != FORMAT_VERSION:
+def _check_version(con: sqlite3.Connection, path: Path) -> None:
+    """Checked before the tables are read: their columns depend on it."""
+    try:
+        row = con.execute(
+            f"SELECT value FROM {METADATA.name} WHERE key = ?",
+            (str(MetadataKey.FORMAT_VERSION),),
+        ).fetchone()
+    except sqlite3.OperationalError as error:  # no metadata table
         raise ValueError(
-            f"{path}: format version {version} is not supported "
-            f"(this atpackage reads {FORMAT_VERSION})"
+            f"{path} is not an atpackage file (missing {[METADATA.name]})"
+        ) from error
+    if row is None:
+        raise ValueError(f"{path}: no {MetadataKey.FORMAT_VERSION} in metadata")
+    if row[0] != FORMAT_VERSION:
+        raise ValueError(
+            f"{path}: format version {row[0]} is not supported "
+            f"(this atpackage reads {FORMAT_VERSION}; an older file can be "
+            "converted with tools/migrate_atpackage.py)"
         )
 
 

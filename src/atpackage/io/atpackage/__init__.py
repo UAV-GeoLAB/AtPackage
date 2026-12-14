@@ -1,7 +1,7 @@
 """The native atpackage format: an OGC GeoPackage with the ``.at.gpkg`` extension.
 
 Holds the package tables (see :mod:`atpackage.schema.tables`) plus GeoPackage
-point layers of images and GCPs for display in GIS software.
+point layers of images and markers for display in GIS software.
 """
 
 from .read import read_atpackage
